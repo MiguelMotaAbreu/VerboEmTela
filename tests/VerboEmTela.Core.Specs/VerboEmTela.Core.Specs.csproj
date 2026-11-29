@@ -18,6 +18,8 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/VerboEmTela.Core/VerboEmTela.Core.csproj" />
+    <ProjectReference Include="../../src/VerboEmTela.Diagnostic/VerboEmTela.Diagnostic.csproj" />
+    <ProjectReference Include="../../src/VerboEmTela.EvidenceProbe/VerboEmTela.EvidenceProbe.csproj" />
     <ProjectReference Include="../../src/VerboEmTela.Ocr.Tesseract/VerboEmTela.Ocr.Tesseract.csproj" />
     <ProjectReference Include="../../src/VerboEmTela.Speech.SherpaOnnx/VerboEmTela.Speech.SherpaOnnx.csproj" />
     <ProjectReference Include="../../src/VerboEmTela.Windows/VerboEmTela.Windows.csproj" />

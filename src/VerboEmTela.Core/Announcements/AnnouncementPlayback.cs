@@ -9,12 +9,28 @@ public sealed class AnnouncementPlayback
     private readonly ISpeechEngine _speech;
     private readonly IAudioOutput _output;
     private readonly TimeProvider _clock;
+    private readonly float _speechSpeed;
+    private long _lastPlaybackStartLatencyTicks = -1;
 
-    public AnnouncementPlayback(ISpeechEngine speech, IAudioOutput output, TimeProvider? clock = null)
+    public AnnouncementPlayback(
+        ISpeechEngine speech,
+        IAudioOutput output,
+        TimeProvider? clock = null,
+        float speechSpeed = 1f)
     {
         _speech = speech ?? throw new ArgumentNullException(nameof(speech));
         _output = output ?? throw new ArgumentNullException(nameof(output));
         _clock = clock ?? TimeProvider.System;
+        _speechSpeed = speechSpeed;
+    }
+
+    internal TimeSpan? LastPlaybackStartLatency
+    {
+        get
+        {
+            var ticks = Volatile.Read(ref _lastPlaybackStartLatencyTicks);
+            return ticks >= 0 ? TimeSpan.FromTicks(ticks) : null;
+        }
     }
 
     // detectedTimestamp must come from GetTimestamp() on the same clock.
@@ -36,7 +52,17 @@ public sealed class AnnouncementPlayback
             return false;
         }
 
-        var audio = _speech.Synthesize(announcement.Text);
+        var audio = _speech.Synthesize(announcement.Text, _speechSpeed);
+        var visualStartTimestamp = announcement.VisualStartTimestamp;
+        Action recordStart = () =>
+        {
+            var latency = _clock.GetElapsedTime(visualStartTimestamp);
+            if (latency >= TimeSpan.Zero)
+            {
+                Volatile.Write(ref _lastPlaybackStartLatencyTicks, latency.Ticks);
+            }
+        };
+
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -53,7 +79,7 @@ public sealed class AnnouncementPlayback
 
             try
             {
-                await _output.PlayAsync(audio, cancellationToken).ConfigureAwait(false);
+                await _output.PlayAsync(audio, cancellationToken, recordStart).ConfigureAwait(false);
                 return true;
             }
             catch (AudioOutputUnavailableException)

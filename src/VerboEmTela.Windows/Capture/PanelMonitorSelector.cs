@@ -58,4 +58,22 @@ public sealed class PanelMonitorSelector
                 matchingMonitorCount),
         };
     }
+
+    public async Task<PanelMonitorSelectionResult> WaitForPanelAsync(
+        CancellationToken cancellationToken = default,
+        TimeProvider? clock = null)
+    {
+        clock ??= TimeProvider.System;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var selection = Select();
+            if (selection.Status is not (PanelMonitorSelectionStatus.NoMonitorsAvailable or PanelMonitorSelectionStatus.NoPanelFound))
+            {
+                return selection;
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(2), clock, cancellationToken).ConfigureAwait(false);
+        }
+    }
 }

@@ -7,7 +7,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="VerboEmTela.Core.Specs" />
     <ProjectReference Include="../VerboEmTela.Core/VerboEmTela.Core.csproj" />
+    <ProjectReference Include="../VerboEmTela.Ocr.Tesseract/VerboEmTela.Ocr.Tesseract.csproj" />
     <ProjectReference Include="../VerboEmTela.Windows/VerboEmTela.Windows.csproj" />
   </ItemGroup>
 </Project>

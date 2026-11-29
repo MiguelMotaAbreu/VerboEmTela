@@ -2,9 +2,12 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Threading.Channels;
 using NAudio;
 using VerboEmTela.Core.Announcements;
 using VerboEmTela.Core.Application;
@@ -16,6 +19,8 @@ using VerboEmTela.Core.Ocr;
 using VerboEmTela.Core.Processing;
 using VerboEmTela.Core.Speech;
 using VerboEmTela.Core.Specs.TestData;
+using VerboEmTela.Diagnostic;
+using VerboEmTela.EvidenceProbe;
 using VerboEmTela.Ocr.Tesseract;
 using VerboEmTela.Speech.SherpaOnnx;
 using VerboEmTela.Windows.Application;
@@ -58,29 +63,62 @@ if (args is ["--check-audio-device"])
     return 0;
 }
 
+if (args is ["--check-status-icon"])
+{
+    VerifyStatusIconAsync().GetAwaiter().GetResult();
+    return 0;
+}
+
+if (args is ["--check-startup-mode", ("silent" or "voice") and var expected, var mode, var startupConfig])
+{
+    var configuration = new MonitoringConfigurationLoader().LoadFile(startupConfig);
+    ChecksStartupAudioAsync(mode, startupConfig, configuration, expectVoice: expected == "voice").GetAwaiter().GetResult();
+    Console.WriteLine($"PASS Startup mode with simulated audio: {mode}");
+    return 0;
+}
+
+if (args is ["--check-integrated-matrix"])
+{
+    VerifyIntegratedCallMatrixAsync().GetAwaiter().GetResult();
+    return 0;
+}
+
 var specifications = new (string Name, Action Run)[]
 {
-    ("waits only the remaining delay from visual start before playing", () => WaitsForNativeCallDelayAsync().GetAwaiter().GetResult()),
+    ("waits only the remaining configured delay from visual start", () => WaitsForNativeCallDelayAsync().GetAwaiter().GetResult()),
     ("discards an announcement if its delayed start reaches expiry", () => ExpiredBeforeScheduledPlaybackAsync().GetAwaiter().GetResult()),
     ("cancels an announcement before its scheduled start", () => CancelsScheduledPlaybackAsync().GetAwaiter().GetResult()),
-    ("retries an unavailable default audio device with the same synthesized speech", () => RetriesUnavailableAudioDeviceAsync().GetAwaiter().GetResult()),
+    ("reports audio unavailability and retries with the same synthesized speech", () => RetriesUnavailableAudioDeviceAsync().GetAwaiter().GetResult()),
+    ("measures from visual onset to playback start through an audio retry", () => MeasuresPlaybackStartLatencyAsync().GetAwaiter().GetResult()),
     ("stops retrying an unavailable output at the announcement deadline", () => ExpiresDuringAudioDeviceFailureAsync().GetAwaiter().GetResult()),
     ("cancels an announcement during the audio retry delay", () => CancelsAudioRetryDelayAsync().GetAwaiter().GetResult()),
     ("plays queued announcements sequentially in insertion order", () => PlaysQueuedAnnouncementsInOrderAsync().GetAwaiter().GetResult()),
+    ("wakes continuous playback and accepts new calls while audio is busy", () => PlaysAnnouncementsContinuouslyAsync().GetAwaiter().GetResult()),
+    ("cancels continuous playback while waiting on an empty queue", () => CancelsContinuousPlaybackAsync(withAudio: false).GetAwaiter().GetResult()),
+    ("cancels continuous playback while an announcement is playing", () => CancelsContinuousPlaybackAsync(withAudio: true).GetAwaiter().GetResult()),
+    ("reports rearming on panel loss and plays only fresh calls after recovery", () => SessionStopsPlaybackOnPanelLossAsync().GetAwaiter().GetResult()),
+    ("pauses playback, clears pending calls, and rearms after resume", () => SessionPausesAndResumesAsync().GetAwaiter().GetResult()),
+    ("keeps a session started in pause idle until explicit resume", () => StartsSessionPausedAsync().GetAwaiter().GetResult()),
+    ("dispatches silent and voiced startup with a fictitious call and simulated audio", () => ChecksStartupModesAsync().GetAwaiter().GetResult()),
+    ("stopping the session cancels an active audio test", () => StopsActiveAudioTestAsync().GetAwaiter().GetResult()),
+    ("stops capture and propagates a terminal audio error", () => SessionStopsCaptureOnAudioFailureAsync().GetAwaiter().GetResult()),
     ("skips announcements that expire while the output is occupied", () => SkipsExpiredQueuedAnnouncementsAsync().GetAwaiter().GetResult()),
     ("keeps remaining announcements after a playback failure", () => ContinuesQueueAfterPlaybackFailureAsync().GetAwaiter().GetResult()),
     ("keeps accepted announcements in FIFO order when the queue fills", QueuesAnnouncementsInOrder),
     ("prunes expired announcements anywhere in the queue at the deadline", PrunesExpiredAnnouncements),
     ("clears pending announcements and allows new ones", ClearsPendingAnnouncements),
     ("enforces queue capacity under concurrent submissions", EnforcesConcurrentQueueCapacity),
+    ("reports fresh pending announcements and peak queue occupancy", ReportsQueueOccupancy),
     ("discards an announcement at the fifteen-second limit", () => ExpiresBeforeSynthesisAsync().GetAwaiter().GetResult()),
     ("discards audio that expires during synthesis", () => ExpiresDuringSynthesisAsync().GetAwaiter().GetResult()),
     ("discards audio when synthesis was canceled", () => CancelsBeforeAnnouncementPlaybackAsync().GetAwaiter().GetResult()),
     ("stops Windows audio before releasing canceled playback", () => CancelsWindowsPlaybackAsync().GetAwaiter().GetResult()),
     ("reports Windows audio failures and allows the next playback", () => RecoversWindowsPlaybackAsync().GetAwaiter().GetResult()),
-    ("scales only announcement samples at the requested volume", () => ScalesWindowsPlaybackVolumeAsync().GetAwaiter().GetResult()),
+    ("scales only announcement samples at the configured volume", () => ScalesWindowsPlaybackVolumeAsync().GetAwaiter().GetResult()),
+    ("an audible test preserves silent captured playback", () => AudioTestPreservesMutedPlaybackAsync().GetAwaiter().GetResult()),
     ("rejects invalid Windows playback volumes", RejectsInvalidPlaybackVolume),
     ("refuses an incomplete local Faber voice package", RejectsIncompleteFaberPackage),
+    ("lists complete local pt-BR voices and rejects missing selections", ChecksLocalVoiceCatalog),
     ("formats a named call with its literal destination", FormatsNamedCallUtterance),
     ("spells out each password character and preserves leading zeroes", FormatsPasswordCallUtterance),
     ("refuses an incomplete call or a malformed password", RejectsIncompleteUtterance),
@@ -113,8 +151,12 @@ var specifications = new (string Name, Action Run)[]
     ("disarms before a call after a long invalid sampling gap", DisarmsBeforeCallAfterLongInvalidGap),
     ("detects an identical recall through the frame pipeline", PipelineDetectsIdenticalRecall),
     ("processes a timed frame sequence in order", () => RunnerProcessesTimedSequence().GetAwaiter().GetResult()),
+    ("summarizes confirmed calls, incomplete periods and panel recovery without call content", CountsOcrMonitoringResults),
     ("preserves capture timestamps from visual onset through enqueue", () => QueuesTimedScreenCall().GetAwaiter().GetResult()),
     ("rejects queued calls without timestamps from the queue clock", RejectsUnalignedCallTimestamps),
+    ("queues detected calls and clears them after confirmed panel loss", () => MonitoringQueuesCallsUntilPanelLoss().GetAwaiter().GetResult()),
+    ("clears pending calls on cancellation and rearms on restart", () => InterruptedMonitoringClearsPendingCalls(failCapture: false).GetAwaiter().GetResult()),
+    ("clears pending calls and reports a capture failure", () => InterruptedMonitoringClearsPendingCalls(failCapture: true).GetAwaiter().GetResult()),
     ("resets processing state after a sequence ends", () => RunnerResetsAfterSequence().GetAwaiter().GetResult()),
     ("rejects an out-of-order frame sequence", RejectsOutOfOrderFrameSequence),
     ("resets processing state when a sequence is cancelled", () => CancelledRunnerResetsState().GetAwaiter().GetResult()),
@@ -160,8 +202,23 @@ var specifications = new (string Name, Action Run)[]
     ("reports layout changes without repeating stable frames", () => ReportsOnlyLayoutChanges().GetAwaiter().GetResult()),
     ("refuses a second application instance", RefusesSecondApplicationInstance),
     ("uses safe monitoring configuration defaults", UsesSafeConfigurationDefaults),
+    ("restricts audio test commands to the test profile", RestrictsAudioTestsToTestProfile),
+    ("places the status window outside the captured monitor", PlacesStatusWindowOutsidePanel),
+    ("startup polls until a unique panel is visible", () => StartupWaitsForPanelAsync().GetAwaiter().GetResult()),
+    ("measures average CPU and private memory from the start of a test", MeasuresProcessResources),
+    ("samples memory at intervals and preserves the highest observed value", SamplesPeakPrivateMemory),
+    ("reads private memory from the current Windows process", ReadsCurrentProcessMemory),
+    ("startup stops waiting for the panel when canceled", () => CancelsStartupPanelWaitAsync().GetAwaiter().GetResult()),
     ("loads a valid monitoring configuration", LoadsValidMonitoringConfiguration),
+    ("saves only audio settings and preserves the configuration on a failed write", SavesOnlyOperationalAudioSettings),
+    ("saves destination pronunciation edits without overwriting other settings or concurrent edits", SavesDestinationPronunciationEdits),
     ("rejects unsafe or unknown configuration values", RejectsUnsafeMonitoringConfiguration),
+    ("rejects ambiguous or invalid configured destination pronunciations", RejectsInvalidConfiguredDestinationPronunciations),
+    ("rejects malformed or incomplete announcement templates in configuration", RejectsInvalidAnnouncementTemplates),
+    ("loads configured OCR regions at frame boundaries", LoadsConfiguredOcrRegions),
+    ("rejects incomplete or out-of-frame OCR regions", RejectsInvalidOcrRegions),
+    ("detects a stable screen call using OCR regions from configuration", () => DetectsScreenCallUsingConfiguredOcrAsync().GetAwaiter().GetResult()),
+    ("reports one completed playback from configured screen OCR", () => DetectsScreenCallUsingConfiguredOcrAsync(withPlayback: true).GetAwaiter().GetResult()),
     ("follows valid application state transitions", FollowsValidApplicationStateTransitions),
     ("rejects invalid application state transitions", RejectsInvalidApplicationStateTransitions),
     ("clears transient content on safety transitions", ClearsTransientContentOnSafetyTransitions),
@@ -171,6 +228,8 @@ var specifications = new (string Name, Action Run)[]
     ("processes the complete synthetic call matrix", ProcessesSyntheticCallMatrix),
     ("validates privacy-safe video evidence metadata", ValidatesVideoEvidenceMetadata),
     ("validates privacy-safe video layout observations", ValidatesVideoLayoutEvidence),
+    ("loads ordered video expectations and rejects mismatched or invalid references without exposing values", ValidatesVideoExpectations),
+    ("compares video occurrences by visual onset and keeps mismatches, missing calls and extras separate", ComparesVideoOccurrences),
 };
 
 var failures = new List<string>();
@@ -556,6 +615,7 @@ static void PipelineDisarmsOnInvalidLayout()
         transition.Status,
         "The first invalid frame must remain a pending transition.");
     Equal(FrameProcessingStatus.InvalidLayout, invalid.Status, "Invalid layout status mismatch.");
+    True(!transition.PanelLost && invalid.PanelLost && !ignored.PanelLost, "Loss must be reported only when confirmed.");
     Equal(
         FrameProcessingStatus.IgnoredUntilDashboard,
         ignored.Status,
@@ -640,6 +700,7 @@ static void DisarmsBeforeCallAfterLongInvalidGap()
         ignored.Status,
         "A call arriving after the grace period must require a new dashboard.");
     Equal(0, extractor.InvocationCount, "A call after confirmed loss must not reach OCR.");
+    True(ignored.PanelLost, "The first valid frame after the grace period must also report the loss.");
 }
 
 static void PipelineDetectsIdenticalRecall()
@@ -709,12 +770,21 @@ static async Task QueuesTimedScreenCall()
 
     clock.Advance(TimeSpan.FromSeconds(2));
     var queue = new AnnouncementQueue(capacity: 1, clock);
-    var pronunciations = new DestinationPronunciationMap(
-        [new KeyValuePair<string, string>("RECEPÇÃO 1", "recepção um")]);
-    Equal(AnnouncementEnqueueResult.Accepted, queue.Enqueue(call, pronunciations), "The queue must accept a call from its clock.");
+    var configuration = new MonitoringConfigurationLoader().Parse(
+        """
+        {
+          "destinationPronunciations": { " recepção  1 ": "recepção um" },
+          "announcementTemplate": "Atenção, {identificação}. Seu destino é {destino}."
+        }
+        """);
+    var pronunciations = configuration.CreateDestinationPronunciationMap();
+    NotNull(pronunciations, "The configured pronunciation map must be loaded.");
+    var template = configuration.CreateAnnouncementTemplate();
+    NotNull(template, "The configured announcement template must be loaded.");
+    Equal(AnnouncementEnqueueResult.Accepted, queue.Enqueue(call, pronunciations, template), "The queue must accept a call from its clock.");
     var announcement = queue.Dequeue();
     NotNull(announcement, "The call must be queued for playback.");
-    Equal("PESSOA TESTE, dirija-se para recepção um.", announcement.Text, "The queue must preserve the destination pronunciation.");
+    Equal("Atenção, PESSOA TESTE. Seu destino é recepção um.", announcement.Text, "Queueing must apply the template and the mapped pronunciation.");
     Equal(captureStartedAt + Ms(600).Ticks, announcement.VisualStartTimestamp, "The visual timestamp must come from the first call frame.");
     Equal(captureStartedAt + Ms(1_500).Ticks, announcement.DetectedTimestamp, "The detection timestamp must come from the confirming frame.");
 
@@ -740,6 +810,130 @@ static void RejectsUnalignedCallTimestamps()
         () => queue.Enqueue(replay with { VisualStartTimestamp = validTimestamp, DetectionTimestamp = unrelatedTimestamp }),
         "The confirming frame must come from the queue clock.");
     True(queue.Dequeue() is null, "Invalid clock metadata must not modify the queue.");
+}
+
+static void CountsOcrMonitoringResults()
+{
+    var statistics = new OcrMonitoringStatistics();
+    statistics.Observe(FrameProcessingStatus.IgnoredUntilDashboard, panelLost: false);
+    statistics.Observe(FrameProcessingStatus.DashboardObserved, panelLost: false);
+    statistics.Observe(FrameProcessingStatus.IncompleteCall, panelLost: false);
+    statistics.Observe(FrameProcessingStatus.IncompleteCall, panelLost: false);
+    statistics.Observe(FrameProcessingStatus.CallObserved, panelLost: false);
+    statistics.Observe(FrameProcessingStatus.CallDetected, panelLost: false);
+    statistics.Observe(FrameProcessingStatus.CallObserved, panelLost: false);
+    Equal(1L, statistics.ConfirmedCalls, "Only emitted occurrences should be counted.");
+    Equal(1L, statistics.IncompleteReadPeriods, "Consecutive incomplete frames form one period.");
+    Equal(0L, statistics.Recoveries, "Initial arming is not a recovery.");
+
+    statistics.Observe(FrameProcessingStatus.IncompleteCall, panelLost: false);
+    statistics.Observe(FrameProcessingStatus.LayoutTransitionObserved, panelLost: false);
+    statistics.Observe(FrameProcessingStatus.DashboardObserved, panelLost: true);
+    statistics.Observe(FrameProcessingStatus.DashboardObserved, panelLost: false);
+    statistics.Observe(FrameProcessingStatus.CallDetected, panelLost: false);
+    statistics.Observe(FrameProcessingStatus.InvalidLayout, panelLost: true);
+    statistics.Observe(FrameProcessingStatus.InvalidLayout, panelLost: false);
+    statistics.Observe(FrameProcessingStatus.IgnoredUntilDashboard, panelLost: false);
+    Equal(2L, statistics.ConfirmedCalls, "A subsequent confirmed occurrence must increment the total.");
+    Equal(2L, statistics.IncompleteReadPeriods, "A separate incomplete period should increment the total.");
+    Equal(2L, statistics.PanelLosses, "Only confirmed losses should be counted.");
+    Equal(1L, statistics.Recoveries, "Loss and return can share one observation and must count once.");
+
+    statistics.Observe(FrameProcessingStatus.DashboardObserved, panelLost: false);
+    Equal(2L, statistics.Recoveries, "The second recovery requires a dashboard after the loss.");
+}
+
+static async Task MonitoringQueuesCallsUntilPanelLoss()
+{
+    var clock = new ManualTimestampProvider();
+    clock.Advance(Ms(4_000));
+    var queue = new AnnouncementQueue(capacity: 1, clock);
+    _ = queue.Enqueue("Anúncio pendente anterior.", clock.GetTimestamp());
+    var runner = new AnnouncementMonitoringRunner(TestFrameProcessor(CompleteExtractor()), queue);
+
+    var dashboard = DashboardFrame();
+    var call = SyntheticFrame((22, 6, 0.90));
+    var invalid = SolidFrame(192, 108, 40, 40, 40);
+    var source = new FrameSequenceSource(new (Rgb24Frame Frame, int At)[]
+    {
+        (call, 0),
+        (dashboard, 100),
+        (call, 200), (call, 500), (call, 800),
+        (invalid, 900), (dashboard, 1_000),
+        (call, 1_100), (call, 1_400), (call, 1_700),
+        (invalid, 1_800), (dashboard, 2_600),
+        (call, 2_700), (call, 3_000), (call, 3_300),
+    }.Select(sample => new CapturedFrame(
+        sample.Frame, Ms(sample.At), new MonotonicTimestamp(clock, Ms(sample.At).Ticks))));
+
+    var results = await CollectAsync(runner.RunAsync(source));
+
+    Equal(FrameProcessingStatus.IgnoredUntilDashboard, results[0].Status, "Content already on-screen at startup must be ignored.");
+    True(results[4].EnqueueResult is AnnouncementEnqueueResult.Accepted, "The first new call must fit after stale contents are cleared.");
+    True(results[9].EnqueueResult is AnnouncementEnqueueResult.Full, "A brief layout transition must preserve the pending call.");
+    True(!results[5].PanelLost && !results[6].PanelLost && !results[10].PanelLost, "An unconfirmed transition must not signal a loss.");
+    True(results[11].PanelLost, "A dashboard returning after the grace period must signal the preceding loss.");
+    Equal(FrameProcessingStatus.DashboardObserved, results[11].Status, "The returning dashboard must also rearm detection.");
+    True(results[14].EnqueueResult is AnnouncementEnqueueResult.Accepted, "Recovery must leave space for a new call.");
+    Equal(3, results.Count(result => result.EnqueueResult.HasValue), "Only confirmed detections may reach the queue.");
+    True(queue.Dequeue() is null, "Ending monitoring must clear pending announcements.");
+}
+
+static async Task InterruptedMonitoringClearsPendingCalls(bool failCapture)
+{
+    var clock = new ManualTimestampProvider();
+    var dashboard = DashboardFrame();
+    var call = SyntheticFrame((22, 6, 0.90));
+    var capture = new StubScreenPixelCapture(index =>
+    {
+        if (failCapture && index == 5)
+        {
+            throw new IOException("The synthetic capture failed.");
+        }
+
+        clock.Advance(Ms(300));
+        return index == 1 ? dashboard : call;
+    });
+    var source = new ScreenFrameSource(capture, new ScreenFrameSourceOptions
+    {
+        Region = new ScreenRegion(0, 0, 192, 108),
+    }, clock);
+    var queue = new AnnouncementQueue(capacity: 1, clock);
+    var runner = new AnnouncementMonitoringRunner(TestFrameProcessor(CompleteExtractor()), queue);
+    using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+    var accepted = false;
+    var interrupted = false;
+    try
+    {
+        await foreach (var result in runner.RunAsync(source, cancellation.Token))
+        {
+            if (result.EnqueueResult is AnnouncementEnqueueResult.Accepted)
+            {
+                accepted = true;
+                if (!failCapture)
+                {
+                    cancellation.Cancel();
+                }
+            }
+        }
+    }
+    catch (OperationCanceledException) when (!failCapture && cancellation.IsCancellationRequested)
+    {
+        interrupted = true;
+    }
+    catch (IOException) when (failCapture)
+    {
+        interrupted = true;
+    }
+
+    True(accepted && interrupted, "The interruption must reach the caller after the call was queued.");
+    True(queue.Dequeue() is null, "The interruption must drop the pending call.");
+
+    var restarted = new FrameSequenceSource([new CapturedFrame(call, TimeSpan.Zero)]);
+    var restartResult = (await CollectAsync(runner.RunAsync(restarted))).Single();
+    Equal(FrameProcessingStatus.IgnoredUntilDashboard, restartResult.Status, "After restarting, a visible call must not be treated as new.");
+    True(restartResult.EnqueueResult is null, "Restarting must not restore any existing audio.");
 }
 
 static async Task RunnerResetsAfterSequence()
@@ -1303,12 +1497,55 @@ static string ScoreRead(
 static void RejectsIncompleteFaberPackage()
 {
     Throws<FileNotFoundException>(
-        () => new FaberSpeechEngine(AppContext.BaseDirectory),
+        () => new PiperSpeechEngine(AppContext.BaseDirectory),
         "A missing local model must fail before invoking the native engine.");
+}
+
+static void ChecksLocalVoiceCatalog()
+{
+    const string alternate = "pt_BR-alternativa-medium";
+    var root = Directory.CreateTempSubdirectory("VerboEmTela-voices-").FullName;
+    try
+    {
+        var defaultVoice = Path.Combine(root, "package", "faber");
+        var configurationPath = Path.Combine(root, "settings", "monitoring.json");
+        var voiceRoot = Path.Combine(Path.GetDirectoryName(configurationPath)!, "vozes");
+        CreateVoiceFiles(defaultVoice, PiperSpeechEngine.DefaultVoiceId);
+        var installed = Path.Combine(voiceRoot, alternate);
+        CreateVoiceFiles(installed, alternate);
+        CreateVoiceFiles(Path.Combine(voiceRoot, "en_US-example-medium"), "en_US-example-medium");
+        Directory.CreateDirectory(Path.Combine(voiceRoot, "pt_BR-incompleta-medium"));
+
+        var catalog = new LocalVoiceCatalog(defaultVoice, configurationPath);
+        SequenceEqual(new[] { PiperSpeechEngine.DefaultVoiceId, alternate }, catalog.VoiceIds,
+            "List Faber first and include only complete local pt-BR alternatives.");
+        catalog.EnsureAvailable(null);
+        catalog.EnsureAvailable(alternate);
+        Throws<FileNotFoundException>(() => catalog.Open("../pt_BR-alternativa-medium"), "Selections cannot escape the local catalog.");
+        File.Delete(Path.Combine(installed, "tokens.txt"));
+        Throws<FileNotFoundException>(() => catalog.Open(alternate), "A removed model must fail instead of silently choosing Faber.");
+        SequenceEqual(new[] { PiperSpeechEngine.DefaultVoiceId }, new LocalVoiceCatalog(defaultVoice, null).VoiceIds,
+            "Retain the default voice when running without a configuration file.");
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
+
+    static void CreateVoiceFiles(string directory, string id)
+    {
+        var phonemes = Directory.CreateDirectory(Path.Combine(directory, "espeak-ng-data"));
+        File.WriteAllText(Path.Combine(directory, $"{id}.onnx"), "fixture");
+        File.WriteAllText(Path.Combine(directory, "tokens.txt"), "fixture");
+        File.WriteAllText(Path.Combine(phonemes.FullName, "phontab"), "fixture");
+    }
 }
 
 static async Task WaitsForNativeCallDelayAsync()
 {
+    var configuration = new MonitoringConfigurationLoader().Parse(
+        """{ "announcementDelayMilliseconds": 2000, "announcementSpeed": 1.25 }""");
+    var startDelay = TimeSpan.FromMilliseconds(configuration.AnnouncementDelayMilliseconds!.Value);
     var clock = new ManualTimestampProvider(suspendTimers: true);
     var visualStart = clock.GetTimestamp();
     clock.Advance(TimeSpan.FromMilliseconds(600));
@@ -1321,9 +1558,10 @@ static async Task WaitsForNativeCallDelayAsync()
         return new SynthesizedSpeech(new[] { 0.5f }, 22_050);
     });
     var output = new StubAudioOutput();
-    var player = new AnnouncementQueuePlayer(queue, speech, output, startDelay: TimeSpan.FromSeconds(2));
+    var player = new AnnouncementQueuePlayer(queue, speech, output, startDelay, (float)configuration.AnnouncementSpeed);
 
     var playback = player.PlayNextAsync();
+    Equal(1.25f, speech.LastSpeed, "The configured speed must be passed to synthesis before applying the remaining delay.");
     Equal(0, output.PlayCount, "Playback must wait for the native sound window.");
     Equal(TimeSpan.FromSeconds(1), clock.LastTimerDelay.GetValueOrDefault(), "The delay must discount detection, queueing and synthesis.");
     clock.Advance(TimeSpan.FromSeconds(1));
@@ -1346,6 +1584,7 @@ static async Task ExpiredBeforeScheduledPlaybackAsync()
 
     Equal(AnnouncementPlaybackResult.Expired, await player.PlayNextAsync(), "An announcement cannot begin at its exact expiry.");
     Equal(0, output.PlayCount, "An announced delay must not extend validity.");
+    Equal(new AnnouncementStatistics(1, 0, 1, 0), queue.Statistics, "A scheduled announcement that cannot play in time must be counted as expired once.");
 }
 
 static async Task CancelsScheduledPlaybackAsync()
@@ -1379,9 +1618,12 @@ static async Task RetriesUnavailableAudioDeviceAsync()
     _ = queue.Enqueue("Sala um.", clock.GetTimestamp());
     _ = queue.Enqueue("Sala dois.", clock.GetTimestamp());
     var unavailable = new StubWavePlayer { InitializationError = new MmException(MmResult.NoDriver, "waveOutOpen") };
+    var busy = new StubWavePlayer { InitializationError = new MmException(MmResult.AlreadyAllocated, "waveOutOpen") };
     var recovered = new StubWavePlayer { CompleteOnPlay = true };
-    var devices = new Queue<StubWavePlayer>([unavailable, recovered]);
-    var output = new DefaultWindowsAudioOutput(() => devices.Dequeue());
+    var devices = new Queue<StubWavePlayer>([unavailable, busy, recovered]);
+    var availability = new List<AudioDeviceAvailability>();
+    var output = new DefaultWindowsAudioOutput(() => devices.Dequeue(), onDeviceAvailabilityChanged: availability.Add);
+    Equal(AudioDeviceAvailability.Unknown, output.DeviceAvailability, "The device must start unverified.");
     var audio = new SynthesizedSpeech(new[] { 0.5f }, 22_050);
     var synthesisCount = 0;
     var speech = new StubSpeechEngine(() =>
@@ -1394,10 +1636,63 @@ static async Task RetriesUnavailableAudioDeviceAsync()
     Equal(AnnouncementPlaybackResult.Played, await player.PlayNextAsync().WaitAsync(TimeSpan.FromSeconds(3)), "The first announcement must play after the output recovers.");
     Equal("Sala um.", speech.LastText!, "Recovery must keep the first announcement.");
     Equal(1, synthesisCount, "Retrying playback must reuse the synthesized samples.");
-    True(unavailable.Disposed && recovered.Disposed, "Both device handles must be released.");
+    True(unavailable.Disposed && busy.Disposed && recovered.Disposed, "Every device handle must be released.");
+    SequenceEqual(new[] { AudioDeviceAvailability.Unavailable, AudioDeviceAvailability.Available }, availability,
+        "Repeated open failures must produce one warning, followed by recovery when playback starts.");
+    Equal(AudioDeviceAvailability.Available, output.DeviceAvailability, "A successful playback must update the last observed availability.");
     var remaining = queue.Dequeue();
     NotNull(remaining, "The next announcement must still be pending.");
     Equal("Sala dois.", remaining.Text, "The retry must preserve the next queued announcement.");
+}
+
+static async Task MeasuresPlaybackStartLatencyAsync()
+{
+    var clock = new ManualTimestampProvider(suspendTimers: true);
+    var queue = new AnnouncementQueue(capacity: 1, clock);
+    var visualStart = clock.GetTimestamp();
+    clock.Advance(Ms(250));
+    Equal(AnnouncementEnqueueResult.Accepted, queue.Enqueue("Sala um.", clock.GetTimestamp(), visualStart),
+        "The queue must preserve the visual timestamp separately from detection.");
+    clock.Advance(Ms(150));
+    var speech = new StubSpeechEngine(() =>
+    {
+        clock.Advance(Ms(200));
+        return new SynthesizedSpeech(new[] { 0.5f }, 22_050);
+    });
+    var failedDevice = new StubWavePlayer { InitializationError = new MmException(MmResult.NoDriver, "waveOutOpen") };
+    var recoveredDevice = new StubWavePlayer();
+    var devices = new Queue<StubWavePlayer>([failedDevice, recoveredDevice]);
+    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var output = new DefaultWindowsAudioOutput(
+        () =>
+        {
+            clock.Advance(Ms(50));
+            return devices.Dequeue();
+        },
+        onPlaybackActiveChanged: active =>
+        {
+            if (active)
+            {
+                started.TrySetResult();
+            }
+        });
+    var player = new AnnouncementQueuePlayer(queue, speech, output);
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+    var playback = player.PlayNextAsync(timeout.Token);
+    True(player.LastPlaybackStartLatency is null, "A failed device open must not count as a start.");
+    Equal(Ms(500), clock.LastTimerDelay!.Value, "The failed attempt must wait before retrying.");
+    clock.Advance(Ms(500));
+    clock.FireSuspendedTimer();
+    await started.Task.WaitAsync(timeout.Token);
+    False(playback.IsCompleted, "The start metric must be available while playback is active.");
+    Equal(Ms(1_200), player.LastPlaybackStartLatency!.Value,
+        "Measure from visual onset through detection, queueing, synthesis and both device attempts.");
+
+    clock.Advance(Ms(800));
+    recoveredDevice.Complete();
+    Equal(AnnouncementPlaybackResult.Played, await playback, "The recovered playback must complete.");
+    Equal(Ms(1_200), player.LastPlaybackStartLatency!.Value, "Playback duration must not be added to start latency.");
 }
 
 static async Task ExpiresDuringAudioDeviceFailureAsync()
@@ -1472,6 +1767,523 @@ static async Task PlaysQueuedAnnouncementsInOrderAsync()
     Equal(AnnouncementPlaybackResult.NoPendingAnnouncement, await player.PlayNextAsync(), "An empty queue must not synthesize.");
 }
 
+static async Task PlaysAnnouncementsContinuouslyAsync()
+{
+    var clock = new ManualTimestampProvider();
+    var queue = new AnnouncementQueue(capacity: 2, clock);
+    var speech = new StubSpeechEngine(() => new SynthesizedSpeech(new[] { 0.5f }, 22_050));
+    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var output = new StubAudioOutput(token =>
+    {
+        started.TrySetResult();
+        return finished.Task.WaitAsync(token);
+    });
+    var player = new AnnouncementQueuePlayer(queue, speech, output);
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    await using var stream = player.PlayContinuouslyAsync(deadline.Token).GetAsyncEnumerator();
+    var first = stream.MoveNextAsync().AsTask();
+
+    try
+    {
+        False(first.IsCompleted, "Continuous playback must wait on an empty queue.");
+        Equal(AnnouncementPlaybackResult.Busy, await player.PlayNextAsync(), "A continuous consumer must reserve the player while waiting.");
+        Equal(AnnouncementEnqueueResult.Accepted, queue.Enqueue("Sala um.", clock.GetTimestamp()), "The first announcement must fit.");
+        await started.Task.WaitAsync(deadline.Token);
+        Equal("Sala um.", speech.LastText!, "Enqueueing must wake the player without an explicit playback request.");
+
+        Equal(AnnouncementEnqueueResult.Accepted, queue.Enqueue("Sala dois.", clock.GetTimestamp()), "The second call must be queued while audio is busy.");
+        Equal(AnnouncementEnqueueResult.Accepted, queue.Enqueue("Sala três.", clock.GetTimestamp()), "The third call must be queued while audio is busy.");
+        Equal(1, output.PlayCount, "The calls arriving during playback must wait their turn.");
+    }
+    finally
+    {
+        finished.SetResult();
+        await first;
+    }
+
+    True(await first, "The first playback must produce a result.");
+    Equal(AnnouncementPlaybackResult.Played, stream.Current, "The first announcement must finish playing.");
+    True(await stream.MoveNextAsync(), "The second announcement must play automatically.");
+    Equal(AnnouncementPlaybackResult.Played, stream.Current, "The second announcement must finish playing.");
+    Equal("Sala dois.", speech.LastText!, "The second announcement must keep its position.");
+    True(await stream.MoveNextAsync(), "The third announcement must play automatically.");
+    Equal(AnnouncementPlaybackResult.Played, stream.Current, "The third announcement must finish playing.");
+    Equal("Sala três.", speech.LastText!, "The third announcement must keep its position.");
+    Equal(3, output.PlayCount, "Each queued announcement must play exactly once.");
+}
+
+static async Task CancelsContinuousPlaybackAsync(bool withAudio)
+{
+    var clock = new ManualTimestampProvider();
+    var queue = new AnnouncementQueue(capacity: 1, clock);
+    var speech = new StubSpeechEngine(() => new SynthesizedSpeech(new[] { 0.5f }, 22_050));
+    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var output = new StubAudioOutput(token => withAudio && started.TrySetResult()
+        ? Task.Delay(Timeout.InfiniteTimeSpan, token)
+        : Task.CompletedTask);
+    var player = new AnnouncementQueuePlayer(queue, speech, output);
+    using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    await using var stream = player.PlayContinuouslyAsync(cancellation.Token).GetAsyncEnumerator();
+    var pending = stream.MoveNextAsync().AsTask();
+
+    if (withAudio)
+    {
+        _ = queue.Enqueue("Sala anterior.", clock.GetTimestamp());
+        await started.Task.WaitAsync(cancellation.Token);
+    }
+
+    cancellation.Cancel();
+    try
+    {
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+    catch (OperationCanceledException) when (pending.IsCanceled && cancellation.IsCancellationRequested)
+    {
+    }
+
+    True(pending.IsCanceled, "Continuous playback must stop when canceled.");
+    Equal(withAudio ? 1 : 0, output.PlayCount, "Cancellation must not start any additional audio.");
+
+    _ = queue.Enqueue("Sala atual.", clock.GetTimestamp());
+    Equal(AnnouncementPlaybackResult.Played, await player.PlayNextAsync(), "Cancellation must release the player for the next call.");
+    Equal("Sala atual.", speech.LastText!, "A later call must start normally.");
+}
+
+static async Task SessionStopsPlaybackOnPanelLossAsync()
+{
+    var clock = new ManualTimestampProvider();
+    clock.Advance(Ms(4_000));
+    var extractor = CompleteExtractor();
+    var completeCall = extractor.Result;
+    var dashboard = DashboardFrame();
+    var call = SyntheticFrame((22, 6, 0.90));
+    var invalid = SolidFrame(192, 108, 40, 40, 40);
+    var speech = new StubSpeechEngine(() => new SynthesizedSpeech(new[] { 0.5f }, 22_050));
+    var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var firstStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var freshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var output = new StubAudioOutput(async token =>
+    {
+        switch (speech.LastText)
+        {
+            case "Destino RECEPÇÃO 1. Chamada para PESSOA TESTE.":
+                firstStarted.SetResult();
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                finally
+                {
+                    clock.Advance(Ms(125));
+                    firstStopped.SetResult();
+                }
+
+                break;
+            case "Destino RECEPÇÃO 1. Chamada para PESSOA NOVA.":
+                freshStarted.SetResult();
+                break;
+            default:
+                throw new InvalidOperationException("A stale or unexpected announcement reached the output.");
+        }
+    });
+    var template = new AnnouncementTemplate("Destino {destino}. Chamada para {identificação}.");
+    var runner = new AnnouncementSessionRunner(
+        TestFrameProcessor(extractor), speech, output, queueCapacity: 2, clock: clock, template: template, speechSpeed: 0.75f);
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+    var armedStates = new List<bool>();
+
+    await runner.RunAsync(new ScriptedFrameSource(ReadFrames), deadline.Token, onPanelArmedChanged: armedStates.Add);
+    SequenceEqual(
+        new[] { true, false, true }, armedStates,
+        "The startup dashboard must arm once, brief transitions must preserve arming, and confirmed loss must be reported before rearming.");
+    Equal(2, output.PlayCount, "Only the interrupted announcement and a new one may reach the output.");
+    Equal(0.75f, speech.LastSpeed, "The configured synthesis speed must carry over after recovery.");
+    Equal(Ms(1_725), runner.LastPanelRearmDuration!.Value,
+        "Measure from the dashboard captured at 2400 ms through playback shutdown at 4125 ms.");
+
+    async IAsyncEnumerable<CapturedFrame> ReadFrames([EnumeratorCancellation] CancellationToken token)
+    {
+        yield return StampFrame(dashboard, 0, clock);
+        True(runner.LastPanelRearmDuration is null, "Startup must not count as a recovery after loss.");
+        yield return StampFrame(call, 100, clock);
+        yield return StampFrame(call, 400, clock);
+        yield return StampFrame(call, 700, clock);
+        await firstStarted.Task.WaitAsync(token);
+
+        yield return StampFrame(dashboard, 800, clock);
+        extractor.Result = completeCall with { Name = "PESSOA PENDENTE" };
+        yield return StampFrame(call, 900, clock);
+        yield return StampFrame(call, 1_200, clock);
+        yield return StampFrame(call, 1_500, clock);
+        False(firstStopped.Task.IsCompleted, "Capture must accept another stable call during playback.");
+
+        yield return StampFrame(invalid, 1_600, clock);
+        False(firstStopped.Task.IsCompleted, "A brief layout transition must preserve ongoing audio.");
+        True(runner.LastPanelRearmDuration is null, "A layout transition alone must not record a recovery.");
+        yield return StampFrame(dashboard, 2_400, clock);
+        True(firstStopped.Task.IsCompleted, "The returning dashboard must stop the previous playback before capturing again.");
+
+        extractor.Result = completeCall with { Name = "PESSOA NOVA" };
+        yield return StampFrame(call, 2_500, clock);
+        yield return StampFrame(call, 2_800, clock);
+        yield return StampFrame(call, 3_100, clock);
+        await freshStarted.Task.WaitAsync(token);
+    }
+}
+
+static async Task ChecksStartupModesAsync()
+{
+    var configuration = new MonitoringConfiguration { Profile = MonitoringConfiguration.ProductionProfile, AnnouncementVolumePercent = 60 };
+    const string path = "monitoring com espaços.json";
+    await ChecksStartupAudioAsync("--startup-monitor", path, configuration, expectVoice: false);
+    await ChecksStartupAudioAsync("--startup-voice", path, configuration, expectVoice: true);
+
+    var pilot = PanelMonitoringCommand.Parse(["--pilot-panel", "faber", "--config", path], "bundled");
+    True(pilot.StartsPaused && !pilot.WaitForPanel, "Keep the supervised pilot paused on launch.");
+    var mutedTest = PanelMonitoringCommand.Parse(["--test-panel", "faber", "--config", path], "bundled");
+    Equal(0f, mutedTest.GetAnnouncementVolume(configuration), "Keep integrated test playback muted.");
+}
+
+static async Task ChecksStartupAudioAsync(string mode, string path, MonitoringConfiguration configuration, bool expectVoice)
+{
+    const string bundled = "bundled-faber";
+    var launch = PanelMonitoringCommand.Parse([mode, path], bundled);
+    Equal(expectVoice ? PanelMonitoringMode.VoiceStartup : PanelMonitoringMode.SilentStartup, launch.Mode, "Resolve the mode selected by the shortcut.");
+    Equal(path, launch.ConfigurationPath!, "Pass through the external configuration path, including spaces.");
+    True(launch.WaitForPanel && launch.UsesOcr && !launch.StartsPaused, "Both startup modes must wait for a panel and arm automatically.");
+
+    var extractor = CompleteExtractor();
+    var processor = TestFrameProcessor(extractor);
+    var confirmed = 0;
+    var openedDevices = 0;
+    var player = new StubWavePlayer { CompleteOnPlay = true };
+    var speech = new StubSpeechEngine(() => new SynthesizedSpeech(new[] { 0.5f }, 22_050));
+    var played = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var source = new ScriptedFrameSource(ReadFrames);
+    await launch.RunOcrAsync(
+        async () =>
+        {
+            var diagnostic = new FrameProcessingRunner(processor);
+            await foreach (var result in diagnostic.RunAsync(source, deadline.Token))
+            {
+                if (result.Status is FrameProcessingStatus.CallDetected)
+                {
+                    confirmed++;
+                }
+            }
+        },
+        async voiceDirectory =>
+        {
+            Equal(bundled, voiceDirectory, "Start with the model packaged alongside the executable.");
+            var output = new DefaultWindowsAudioOutput(() =>
+            {
+                openedDevices++;
+                return player;
+            }, launch.GetAnnouncementVolume(configuration));
+            var session = DiagnosticVoiceSession.Create(processor, speech, output, configuration, queueCapacity: 8);
+            var commands = Channel.CreateUnbounded<AnnouncementSessionCommand>();
+            await AnnouncementSessionController.RunAsync(
+                token => session.RunAsync(source, token, result =>
+                {
+                    if (result is AnnouncementPlaybackResult.Played)
+                    {
+                        played.TrySetResult();
+                    }
+                }),
+                commands.Reader.ReadAsync, _ => { }, deadline.Token, startPaused: launch.StartsPaused);
+            Equal(1L, session.Statistics.Played, "Play the new call exactly once.");
+        });
+
+    Equal(expectVoice ? 0 : 1, confirmed, "The silent diagnostic must still detect the new fictitious call.");
+    Equal(expectVoice ? 1 : 0, openedDevices, "Use the simulated output only when the startup shortcut requests voice.");
+    if (expectVoice)
+    {
+        Equal("PESSOA NOVA, dirija-se para RECEPÇÃO 1.", speech.LastText!, "Ignore content already visible before arming.");
+        var bytes = new byte[2];
+        Equal(bytes.Length, player.Source!.Read(bytes, 0, bytes.Length), "One PCM sample must reach the simulated device.");
+        var expectedSample = short.MaxValue * 0.5f * configuration.GetAnnouncementVolume();
+        True(Math.Abs(BinaryPrimitives.ReadInt16LittleEndian(bytes) - expectedSample) <= 1f, "Use the operational volume from the external JSON.");
+    }
+    else
+    {
+        True(speech.LastText is null && player.Source is null, "Silent OCR must bypass synthesis and audio altogether.");
+    }
+
+    async IAsyncEnumerable<CapturedFrame> ReadFrames([EnumeratorCancellation] CancellationToken token)
+    {
+        const int lastFrameMilliseconds = 1_400;
+        var clock = TimeProvider.System;
+        var lastFrameTimestamp = clock.GetTimestamp();
+        var call = SyntheticFrame((22, 6, 0.90));
+        yield return FrameAt(call, 0);
+        yield return FrameAt(call, 300);
+        yield return FrameAt(call, 600);
+        yield return FrameAt(DashboardFrame(), 700);
+        extractor.Result = extractor.Result with { Name = "PESSOA NOVA" };
+        yield return FrameAt(call, 800);
+        yield return FrameAt(call, 1_100);
+        yield return FrameAt(call, lastFrameMilliseconds);
+        if (expectVoice)
+        {
+            await played.Task.WaitAsync(token);
+        }
+
+        CapturedFrame FrameAt(Rgb24Frame frame, int milliseconds)
+        {
+            var age = (lastFrameMilliseconds - milliseconds) * clock.TimestampFrequency / 1_000;
+            return new CapturedFrame(frame, Ms(milliseconds), new MonotonicTimestamp(clock, lastFrameTimestamp - age));
+        }
+    }
+}
+
+static async Task SessionPausesAndResumesAsync()
+{
+    var clock = new ManualTimestampProvider();
+    clock.Advance(Ms(4_000));
+    var extractor = CompleteExtractor();
+    var complete = extractor.Result;
+    var dashboard = DashboardFrame();
+    var call = SyntheticFrame((22, 6, 0.90));
+    var commands = Channel.CreateUnbounded<AnnouncementSessionCommand>();
+    var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var firstStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var queued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var audioTestFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var freshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var spoken = new List<string>();
+    var reports = new List<string>();
+    var runs = 0;
+    var audioTests = 0;
+    var speech = new StubSpeechEngine(() => new SynthesizedSpeech(new[] { 0.5f }, 22_050));
+    var output = new StubAudioOutput(async token =>
+    {
+        spoken.Add(speech.LastText!);
+        if (spoken.Count == 1)
+        {
+            firstStarted.SetResult();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            }
+            finally
+            {
+                firstStopped.SetResult();
+            }
+        }
+        else
+        {
+            freshStarted.TrySetResult();
+        }
+    });
+    var runner = new AnnouncementSessionRunner(TestFrameProcessor(extractor), speech, output, queueCapacity: 2, clock: clock);
+    var source = new ScriptedFrameSource(ReadFrames);
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+    var controlled = AnnouncementSessionController.RunAsync(
+        token => runner.RunAsync(source, token, onPanelArmedChanged: armed => reports.Add(armed ? "Monitorando" : "Armando")),
+        commands.Reader.ReadAsync,
+        isPaused =>
+        {
+            reports.Add(isPaused ? "Pausado" : "Armando");
+            if (isPaused)
+            {
+                paused.SetResult();
+            }
+        },
+        deadline.Token,
+        playAudioTest: _ =>
+        {
+            audioTests++;
+            return Task.CompletedTask;
+        },
+        reportAudioTestActive: active =>
+        {
+            if (!active)
+            {
+                audioTestFinished.TrySetResult();
+            }
+        });
+
+    await queued.Task.WaitAsync(deadline.Token);
+    await commands.Writer.WriteAsync(AnnouncementSessionCommand.TestAudio, deadline.Token);
+    await commands.Writer.WriteAsync(AnnouncementSessionCommand.Pause, deadline.Token);
+    await paused.Task.WaitAsync(deadline.Token);
+    True(firstStopped.Task.IsCompleted, "Pause must wait for active playback to stop.");
+    Equal(1, runs, "Capture must stay stopped until resumed.");
+    Equal(new AnnouncementStatistics(2, 0, 0, 0), runner.Statistics, "Pause must preserve admission totals without counting canceled announcements as expired.");
+    Equal(0, runner.GetQueueSnapshot().Pending, "Pausing must empty the pending queue.");
+    Equal(1, runner.GetQueueSnapshot().PeakPending, "Pausing must preserve the session peak.");
+    Equal(0, audioTests, "An audio test cannot run during live capture.");
+    await commands.Writer.WriteAsync(AnnouncementSessionCommand.TestAudio, deadline.Token);
+    await audioTestFinished.Task.WaitAsync(deadline.Token);
+    Equal(1, audioTests, "A paused session must allow the audio test.");
+    await commands.Writer.WriteAsync(AnnouncementSessionCommand.Resume, deadline.Token);
+    await freshStarted.Task.WaitAsync(deadline.Token);
+    await commands.Writer.WriteAsync(AnnouncementSessionCommand.Stop, deadline.Token);
+    await controlled;
+    Equal(new AnnouncementStatistics(3, 0, 0, 1), runner.Statistics, "The new announcement must add to the same session totals after resume.");
+    True(runner.LastPanelRearmDuration is null, "A manual pause and resume must not count as recovery after loss.");
+
+    SequenceEqual(new[]
+    {
+        "PESSOA TESTE, dirija-se para RECEPÇÃO 1.",
+        "PESSOA NOVA, dirija-se para RECEPÇÃO 1.",
+    }, spoken, "Neither the pending nor the already visible call may be played after resume.");
+    SequenceEqual(new[] { "Monitorando", "Pausado", "Armando", "Monitorando" }, reports,
+        "Resume must report rearming before the new dashboard can enable announcements.");
+
+    async IAsyncEnumerable<CapturedFrame> ReadFrames([EnumeratorCancellation] CancellationToken token)
+    {
+        if (++runs == 1)
+        {
+            yield return StampFrame(dashboard, 0, clock);
+            yield return StampFrame(call, 100, clock);
+            yield return StampFrame(call, 400, clock);
+            yield return StampFrame(call, 700, clock);
+            await firstStarted.Task.WaitAsync(token);
+            yield return StampFrame(dashboard, 800, clock);
+            extractor.Result = complete with { Name = "PESSOA PENDENTE" };
+            yield return StampFrame(call, 900, clock);
+            yield return StampFrame(call, 1_200, clock);
+            yield return StampFrame(call, 1_500, clock);
+            queued.SetResult();
+        }
+        else
+        {
+            yield return StampFrame(call, 0, clock);
+            yield return StampFrame(call, 300, clock);
+            yield return StampFrame(call, 600, clock);
+            yield return StampFrame(dashboard, 700, clock);
+            extractor.Result = complete with { Name = "PESSOA NOVA" };
+            yield return StampFrame(call, 800, clock);
+            yield return StampFrame(call, 1_100, clock);
+            yield return StampFrame(call, 1_400, clock);
+        }
+
+        await Task.Delay(Timeout.InfiniteTimeSpan, token);
+    }
+}
+
+static async Task StartsSessionPausedAsync()
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var commands = Channel.CreateUnbounded<AnnouncementSessionCommand>();
+    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var pausedStates = new List<bool>();
+
+    var controlled = AnnouncementSessionController.RunAsync(async token =>
+    {
+        started.SetResult();
+        try
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        }
+        finally
+        {
+            stopped.SetResult();
+        }
+    }, commands.Reader.ReadAsync, pausedStates.Add, deadline.Token, startPaused: true);
+
+    SequenceEqual(new[] { true }, pausedStates, "The session must report its initial pause before reading commands.");
+    False(started.Task.IsCompleted, "Capture and playback must wait for an explicit resume.");
+    await commands.Writer.WriteAsync(AnnouncementSessionCommand.Resume, deadline.Token);
+    await started.Task.WaitAsync(deadline.Token);
+    SequenceEqual(new[] { true, false }, pausedStates, "Resume must restore the arming state before the session runs.");
+    await commands.Writer.WriteAsync(AnnouncementSessionCommand.Stop, deadline.Token);
+    await controlled.WaitAsync(deadline.Token);
+    True(stopped.Task.IsCompleted, "Stopping the pilot must cancel and await active work.");
+}
+
+static async Task StopsActiveAudioTestAsync()
+{
+    var commands = Channel.CreateUnbounded<AnnouncementSessionCommand>();
+    var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var testStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var testStopped = false;
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var controlled = AnnouncementSessionController.RunAsync(
+        token => Task.Delay(Timeout.InfiniteTimeSpan, token),
+        commands.Reader.ReadAsync,
+        _ => paused.SetResult(),
+        deadline.Token,
+        playAudioTest: async token =>
+        {
+            testStarted.SetResult();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            }
+            finally
+            {
+                testStopped = token.IsCancellationRequested;
+            }
+        });
+
+    await commands.Writer.WriteAsync(AnnouncementSessionCommand.Pause, deadline.Token);
+    await paused.Task.WaitAsync(deadline.Token);
+    await commands.Writer.WriteAsync(AnnouncementSessionCommand.TestAudio, deadline.Token);
+    await testStarted.Task.WaitAsync(deadline.Token);
+    await commands.Writer.WriteAsync(AnnouncementSessionCommand.Stop, deadline.Token);
+    await controlled.WaitAsync(deadline.Token);
+    True(testStopped, "Ending the session must cancel and await the audio test.");
+}
+
+static async Task SessionStopsCaptureOnAudioFailureAsync()
+{
+    var clock = new ManualTimestampProvider();
+    clock.Advance(Ms(2_000));
+    var dashboard = DashboardFrame();
+    var call = SyntheticFrame((22, 6, 0.90));
+    var awaitingCapture = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var captureCancelled = false;
+    var speech = new StubSpeechEngine(() => new SynthesizedSpeech(new[] { 0.5f }, 22_050));
+    var failure = new IOException("Simulated terminal audio failure.");
+    var output = new StubAudioOutput(async token =>
+    {
+        await awaitingCapture.Task.WaitAsync(token);
+        throw failure;
+    });
+    var runner = new AnnouncementSessionRunner(TestFrameProcessor(CompleteExtractor()), speech, output, queueCapacity: 2, clock: clock);
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+
+    try
+    {
+        await runner.RunAsync(new ScriptedFrameSource(ReadFrames), deadline.Token);
+        throw new InvalidOperationException("The session did not report the audio failure.");
+    }
+    catch (IOException error) when (ReferenceEquals(error, failure))
+    {
+        True(captureCancelled, "An audio failure must cancel and finish the waiting capture.");
+        False(deadline.IsCancellationRequested, "Audio must halt the capture before the test deadline.");
+    }
+
+    async IAsyncEnumerable<CapturedFrame> ReadFrames([EnumeratorCancellation] CancellationToken token)
+    {
+        yield return StampFrame(dashboard, 0, clock);
+        yield return StampFrame(call, 100, clock);
+        yield return StampFrame(call, 400, clock);
+        yield return StampFrame(call, 700, clock);
+        awaitingCapture.SetResult();
+        try
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        }
+        finally
+        {
+            captureCancelled = token.IsCancellationRequested;
+        }
+    }
+}
+
+static CapturedFrame StampFrame(Rgb24Frame frame, int observedMilliseconds, TimeProvider clock)
+{
+    var observedAt = Ms(observedMilliseconds);
+    return new CapturedFrame(frame, observedAt, new MonotonicTimestamp(clock, observedAt.Ticks));
+}
+
 static async Task SkipsExpiredQueuedAnnouncementsAsync()
 {
     var clock = new ManualTimestampProvider();
@@ -1492,6 +2304,7 @@ static async Task SkipsExpiredQueuedAnnouncementsAsync()
     Equal(AnnouncementPlaybackResult.Played, await player.PlayNextAsync(), "The current announcement must still play.");
     Equal("Sala atual.", speech.LastText!, "An expired pending announcement must not be synthesized.");
     Equal(2, output.PlayCount, "Only the started and current announcements may reach the device.");
+    Equal(new AnnouncementStatistics(3, 0, 1, 2), queue.Statistics, "The expired pending announcement must be counted without a playback callback.");
 }
 
 static async Task ContinuesQueueAfterPlaybackFailureAsync()
@@ -1554,6 +2367,7 @@ static void PrunesExpiredAnnouncements()
     NotNull(fresh, "A fresh announcement must survive cleanup.");
     Equal("Sala dois.", fresh.Text, "Dequeueing must skip the item that just expired.");
     True(queue.Dequeue() is null, "Expired announcements must not be returned later.");
+    Equal(new AnnouncementStatistics(3, 0, 3, 0), queue.Statistics, "Count late arrivals and removals during enqueue or dequeue once each.");
 }
 
 static void ClearsPendingAnnouncements()
@@ -1584,12 +2398,38 @@ static void EnforcesConcurrentQueueCapacity()
     });
 
     Equal(4, accepted, "Concurrent submissions must not exceed the configured capacity.");
+    Equal(new AnnouncementStatistics(4, 28, 0, 0), queue.Statistics, "Concurrent admissions must count every accepted and refused announcement.");
     for (var index = 0; index < accepted; index++)
     {
         True(queue.Dequeue() is not null, "Every accepted announcement must be available once.");
     }
 
     True(queue.Dequeue() is null, "No extra announcement may remain.");
+}
+
+static void ReportsQueueOccupancy()
+{
+    var clock = new ManualTimestampProvider();
+    var queue = new AnnouncementQueue(capacity: 3, clock);
+    Equal(new AnnouncementQueueSnapshot(default, 0, 0, 3), queue.GetSnapshot(), "A new queue must start empty.");
+
+    _ = queue.Enqueue("Sala anterior.", clock.GetTimestamp());
+    clock.Advance(TimeSpan.FromSeconds(1));
+    _ = queue.Enqueue("Sala um.", clock.GetTimestamp());
+    _ = queue.Enqueue("Sala dois.", clock.GetTimestamp());
+    Equal(new AnnouncementQueueSnapshot(new AnnouncementStatistics(3, 0, 0, 0), 3, 3, 3), queue.GetSnapshot(),
+        "All three admissions must be counted at peak occupancy.");
+
+    clock.Advance(TimeSpan.FromSeconds(14));
+    Equal(new AnnouncementQueueSnapshot(new AnnouncementStatistics(3, 0, 0, 0), 2, 3, 3), queue.GetSnapshot(),
+        "The snapshot must omit expired announcements without mutating counters.");
+    Equal("Sala um.", queue.Dequeue()!.Text, "Reading occupancy must not change delivery order.");
+    Equal(new AnnouncementQueueSnapshot(new AnnouncementStatistics(3, 0, 1, 0), 1, 3, 3), queue.GetSnapshot(),
+        "A dequeued announcement must stop occupying the pending queue and expiration must be counted once.");
+
+    queue.Clear();
+    Equal(new AnnouncementQueueSnapshot(new AnnouncementStatistics(3, 0, 1, 0), 0, 3, 3), queue.GetSnapshot(),
+        "Clearing pending announcements must preserve the session peak and totals.");
 }
 
 static async Task ExpiresBeforeSynthesisAsync()
@@ -1659,7 +2499,10 @@ static async Task CancelsBeforeAnnouncementPlaybackAsync()
 static async Task VerifyWindowsAudioDeviceAsync()
 {
     const int sampleRate = 22_050;
-    var output = new DefaultWindowsAudioOutput();
+    var playbackStates = new List<bool>();
+    var availability = new List<AudioDeviceAvailability>();
+    var output = new DefaultWindowsAudioOutput(
+        onPlaybackActiveChanged: playbackStates.Add, onDeviceAvailabilityChanged: availability.Add);
     await output.PlayAsync(new SynthesizedSpeech(new float[sampleRate / 5], sampleRate))
         .WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -1673,19 +2516,192 @@ static async Task VerifyWindowsAudioDeviceAsync()
     }
     catch (OperationCanceledException) when (playback.IsCanceled)
     {
+        SequenceEqual(new[] { true, false, true, false }, playbackStates, "The actual device must report both playback intervals.");
+        SequenceEqual(new[] { AudioDeviceAvailability.Available }, availability,
+            "Starting playback on the actual device must report availability once.");
         Console.WriteLine("PASS Windows audio device: silent playback completed and canceled.");
     }
+}
+
+static async Task VerifyStatusIconAsync()
+{
+    var timeout = TimeSpan.FromSeconds(5);
+    var icon = await NotificationAreaStatus.OpenAsync(ApplicationState.Starting).WaitAsync(timeout);
+    try
+    {
+        Equal((true, "VerboEmTela — Iniciando"), await icon.ReadIconAsync().WaitAsync(timeout),
+            "The icon must start with the current status.");
+        icon.SetState(ApplicationState.Monitoring);
+        Equal((true, "VerboEmTela — Monitorando"), await icon.ReadIconAsync().WaitAsync(timeout),
+            "The icon must reflect when monitoring starts.");
+        icon.SetState(ApplicationState.Paused);
+        Equal((true, "VerboEmTela — Pausado"), await icon.ReadIconAsync().WaitAsync(timeout),
+            "The icon must reflect pausing.");
+    }
+    finally
+    {
+        await icon.DisposeAsync().AsTask().WaitAsync(timeout);
+    }
+
+    Console.WriteLine("PASS Windows status icon: created, updated and disposed.");
+    var windowChecked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var configurationPath = Path.GetTempFileName();
+    var thread = new Thread(() =>
+    {
+        try
+        {
+            var machine = new ApplicationStateMachine(new CountingContentCleaner());
+            machine.CompleteStartup();
+            machine.ConfirmPanelReady();
+            var monitor = new DisplayMonitor("MONITOR DE TESTE", new ScreenRegion(0, 0, 1920, 1080), isPrimary: true);
+            var commands = new List<AnnouncementSessionCommand>();
+            var testingAudio = false;
+            var audioTestEnabled = false;
+            const string alternate = "pt_BR-alternativa-medium";
+            var audioSettings = new PanelAudioSettings(75, 1.15m, PiperSpeechEngine.DefaultVoiceId);
+            var saved = new List<PanelAudioSettings>();
+            File.WriteAllText(configurationPath, """{ "destinationPronunciations": { "SALA 2": "sala dois" } }""");
+            using var window = new PanelStatusWindow(
+                monitor,
+                new System.Drawing.Rectangle(0, 0, 1920, 1080),
+                new System.Drawing.Rectangle(-500, 12, 460, 380),
+                () => new PanelStatusSnapshot(
+                    machine.Current, new AnnouncementStatistics(7, 3, 2, 4), "Áudio disponível.",
+                    audioTestEnabled, testingAudio, AudioSettings: audioSettings,
+                    VoiceOptions: [new(PiperSpeechEngine.DefaultVoiceId, "Faber"), new(alternate, "Alternativa")]),
+                commands.Add,
+                settings => audioSettings = settings,
+                saved.Add,
+                configurationPath);
+
+            var displayed = window.Controls.OfType<System.Windows.Forms.Label>().Single().Text;
+            foreach (var fragment in new[] { "Monitorando", "MONITOR DE TESTE", "Áudio disponível.", "Aceitas — 7", "fila cheia — 3", "Expiradas — 2", "Reproduzidas — 4" })
+            {
+                True(displayed.Contains(fragment, StringComparison.Ordinal), $"The status window must show {fragment}.");
+            }
+
+            var controls = window.Controls.OfType<System.Windows.Forms.FlowLayoutPanel>()
+                .SelectMany(panel => panel.Controls.Cast<System.Windows.Forms.Control>()).ToArray();
+            var buttons = controls.OfType<System.Windows.Forms.Button>()
+                .ToDictionary(button => button.Text, StringComparer.Ordinal);
+            var volume = controls.OfType<System.Windows.Forms.NumericUpDown>()
+                .Single(control => control.AccessibleName == "Volume em porcentagem");
+            var speed = controls.OfType<System.Windows.Forms.NumericUpDown>()
+                .Single(control => control.AccessibleName == "Velocidade da voz");
+            var voice = controls.OfType<System.Windows.Forms.ComboBox>().Single();
+            var editor = window.Controls.OfType<DestinationPronunciationsEditor>().Single();
+            var editorLayout = editor.Controls.OfType<System.Windows.Forms.TableLayoutPanel>().Single();
+            var grid = editorLayout.Controls.OfType<System.Windows.Forms.DataGridView>().Single();
+            var editButtons = editorLayout.Controls.OfType<System.Windows.Forms.FlowLayoutPanel>().Single().Controls
+                .OfType<System.Windows.Forms.Button>().ToDictionary(button => button.Text, StringComparer.Ordinal);
+            Equal(75m, volume.Value, "Initialize preview volume from the session options.");
+            Equal(1.15m, speed.Value, "Initialize preview speed from the session options.");
+            Equal(PiperSpeechEngine.DefaultVoiceId, ((PanelVoiceOption)voice.SelectedItem!).Id, "Initialize the voice selection from the session options.");
+            True(!volume.Enabled && !speed.Enabled && !voice.Enabled, "Keep the preview controls disabled while monitoring.");
+            True(buttons["Pausar"].Enabled && !buttons["Retomar"].Enabled && buttons["Encerrar"].Enabled,
+                "Monitoring must allow pause and stop.");
+            using var clicks = new StatusWindowClickProbe();
+            clicks.SendClick(buttons["Salvar ajustes"]);
+            Equal(0, saved.Count, "Ignore stale save commands while monitoring.");
+            False(buttons["Editar destinos"].Enabled, "Begin destination edits only while paused.");
+            clicks.SendClick(buttons["Editar destinos"]);
+            Equal(1, grid.Rows.Count, "A click while monitoring must not load the destination editor.");
+            clicks.SendClick(buttons["Pausar"]);
+            machine.Pause();
+            window.RefreshStatus();
+            True(!buttons["Pausar"].Enabled && buttons["Retomar"].Enabled && buttons["Encerrar"].Enabled,
+                "A paused session must allow resume and stop.");
+            False(buttons["Testar áudio"].Enabled, "A profile without the test feature must keep it disabled.");
+            audioTestEnabled = true;
+            window.RefreshStatus();
+            True(buttons["Testar áudio"].Enabled, "The test profile must allow preview while paused.");
+            True(volume.Enabled && speed.Enabled && voice.Enabled, "Enable the preview settings while paused in test mode.");
+            volume.Value = 40;
+            speed.Value = 1.35m;
+            voice.SelectedIndex = 1;
+            window.RefreshStatus();
+            Equal(new PanelAudioSettings(40, 1.35m, alternate), audioSettings, "Send all chosen values without resetting them on refresh.");
+            Equal(0, saved.Count, "Editing the controls must not save the configuration.");
+            clicks.SendClick(buttons["Salvar ajustes"]);
+            SequenceEqual(new[] { new PanelAudioSettings(40, 1.35m, alternate) }, saved, "Save only on an explicit request with the selected values.");
+            clicks.SendClick(buttons["Testar áudio"]);
+            testingAudio = true;
+            window.RefreshStatus();
+            True(!buttons["Testar áudio"].Enabled && !buttons["Retomar"].Enabled && buttons["Encerrar"].Enabled,
+                "During the audio test, only stopping must remain available.");
+            True(!volume.Enabled && !speed.Enabled && !voice.Enabled, "Keep the preview settings fixed during an active test.");
+            False(buttons["Salvar ajustes"].Enabled, "Do not save while the audio test is playing.");
+            False(buttons["Editar destinos"].Enabled, "Do not edit destinations during the audio test.");
+            testingAudio = false;
+            window.RefreshStatus();
+            clicks.SendClick(buttons["Editar destinos"]);
+            Equal("SALA 2", (string)grid.Rows[0].Cells[0].Value!, "Load the mappings from the external configuration.");
+            grid.Rows[0].Cells[1].Value = "rascunho descartado";
+            clicks.SendClick(editButtons["Cancelar"]);
+            clicks.SendClick(buttons["Editar destinos"]);
+            Equal("sala dois", (string)grid.Rows[0].Cells[1].Value!, "Cancel must discard the draft.");
+            grid.CurrentCell = grid.Rows[0].Cells[0];
+            clicks.SendClick(editButtons["Remover linha"]);
+            Equal(1, grid.Rows.Count, "Only the placeholder remains after removal.");
+            grid.Rows.Add("SALA EXTRA", "sala extra");
+            grid.Rows.Add(" sala  extra ", "ambígua");
+            clicks.SendClick(editButtons["Salvar destinos"]);
+            True(editorLayout.Controls.OfType<System.Windows.Forms.Label>().Single().Text.Contains("distintos", StringComparison.Ordinal),
+                "Show the validation error while keeping the draft open.");
+            grid.CurrentCell = grid.Rows[1].Cells[0];
+            clicks.SendClick(editButtons["Remover linha"]);
+            clicks.SendClick(editButtons["Salvar destinos"]);
+            var reloaded = new MonitoringConfigurationLoader().LoadFile(configurationPath).DestinationPronunciations!;
+            Equal(1, reloaded.Count, "Save only the edited destination mapping.");
+            Equal("sala extra", reloaded["SALA EXTRA"], "Save the new destination exactly once.");
+            True(window.Controls.OfType<System.Windows.Forms.Label>().Single().Text.Contains("Destinos salvos", StringComparison.Ordinal),
+                "Return to the status view with a save confirmation.");
+            clicks.SendClick(buttons["Retomar"]);
+            machine.Resume();
+            window.RefreshStatus();
+            True(buttons["Pausar"].Enabled && !buttons["Retomar"].Enabled, "Rearming must allow pause again.");
+            clicks.SendClick(buttons["Encerrar"]);
+            _ = window.Handle;
+            window.Close();
+            True(window.IsDisposed, "Closing the window must dispose its controls.");
+            SequenceEqual(new[]
+            {
+                AnnouncementSessionCommand.Pause, AnnouncementSessionCommand.TestAudio,
+                AnnouncementSessionCommand.Resume, AnnouncementSessionCommand.Stop,
+            }, commands, "The buttons must send the corresponding commands and closing the window must add none.");
+
+            windowChecked.SetResult();
+        }
+        catch (Exception exception)
+        {
+            windowChecked.SetException(exception);
+        }
+    }) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.STA);
+    try
+    {
+        thread.Start();
+        await windowChecked.Task.WaitAsync(timeout);
+    }
+    finally
+    {
+        File.Delete(configurationPath);
+    }
+
+    Console.WriteLine("PASS Windows status window: synthetic status, commands, audio settings and destination editing.");
 }
 
 static async Task CancelsWindowsPlaybackAsync()
 {
     var player = new StubWavePlayer();
-    var output = new DefaultWindowsAudioOutput(() => player);
+    var playbackStates = new List<bool>();
+    var output = new DefaultWindowsAudioOutput(() => player, onPlaybackActiveChanged: playbackStates.Add);
     var speech = new SynthesizedSpeech(new[] { 0f, 0.5f, -0.5f }, 22_050);
     using var cancellation = new CancellationTokenSource();
     var playback = output.PlayAsync(speech, cancellation.Token);
 
     False(playback.IsCompleted, "Playback must await the device completion event.");
+    SequenceEqual(new[] { true }, playbackStates, "Playback must be indicated after the device starts.");
     Equal(22_050, player.OutputWaveFormat.SampleRate, "Playback must preserve sample rate.");
     Equal(1, player.OutputWaveFormat.Channels, "Faber output must play in mono.");
     Equal(16, player.OutputWaveFormat.BitsPerSample, "Samples must be converted to PCM16.");
@@ -1696,6 +2712,7 @@ static async Task CancelsWindowsPlaybackAsync()
     cancellation.Cancel();
     await player.StopRequested.Task.WaitAsync(TimeSpan.FromSeconds(2));
     False(player.Disposed, "The device must acknowledge stopping before it can be disposed.");
+    SequenceEqual(new[] { true }, playbackStates, "A cancel request must await device confirmation before reporting the end.");
     player.Complete();
 
     try
@@ -1706,6 +2723,7 @@ static async Task CancelsWindowsPlaybackAsync()
     catch (OperationCanceledException) when (playback.IsCanceled)
     {
         True(player.Disposed, "Canceled playback must release the device.");
+        SequenceEqual(new[] { true, false }, playbackStates, "Confirmed cancellation must end the playback indication.");
     }
 }
 
@@ -1715,13 +2733,15 @@ static async Task RecoversWindowsPlaybackAsync()
     var disconnected = new StubWavePlayer();
     var recovered = new StubWavePlayer();
     var devices = new Queue<StubWavePlayer>([unavailable, disconnected, recovered]);
-    var output = new DefaultWindowsAudioOutput(() => devices.Dequeue());
+    var playbackStates = new List<bool>();
+    var output = new DefaultWindowsAudioOutput(() => devices.Dequeue(), onPlaybackActiveChanged: playbackStates.Add);
     var speech = new SynthesizedSpeech(new[] { 0.5f }, 22_050);
 
     Throws<IOException>(
         () => output.PlayAsync(speech).GetAwaiter().GetResult(),
         "An unavailable default device must report failure.");
     True(unavailable.Disposed, "A failed initialization must release the device.");
+    Equal(0, playbackStates.Count, "An initialization failure must not be reported as playback.");
 
     var interrupted = output.PlayAsync(speech);
     disconnected.Complete(new MmException(MmResult.NoDriver, "waveOutWrite"));
@@ -1729,20 +2749,23 @@ static async Task RecoversWindowsPlaybackAsync()
         () => interrupted.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult(),
         "A failure after playback started must keep its original type.");
     True(disconnected.Disposed, "A failed playback must release the device.");
+    SequenceEqual(new[] { true, false }, playbackStates, "A device failure during playback must end its indication.");
 
     var next = output.PlayAsync(speech);
     recovered.Complete();
     await next.WaitAsync(TimeSpan.FromSeconds(2));
     True(recovered.Disposed, "Successful playback must release the device.");
+    SequenceEqual(new[] { true, false, true, false }, playbackStates, "The indication must follow successful playback after recovery.");
 }
 
 static async Task ScalesWindowsPlaybackVolumeAsync()
 {
     var samples = new[] { 0.75f, -0.75f };
     var speech = new SynthesizedSpeech(samples, 22_050);
-    var full = await ReadPlaybackSamplesAsync(volume: 1f);
-    var half = await ReadPlaybackSamplesAsync(volume: 0.5f);
-    var muted = await ReadPlaybackSamplesAsync(volume: 0f);
+    var loader = new MonitoringConfigurationLoader();
+    var full = await ReadPlaybackSamplesAsync(loader.Parse("{}").GetAnnouncementVolume());
+    var half = await ReadPlaybackSamplesAsync(loader.Parse("""{ "announcementVolumePercent": 50 }""").GetAnnouncementVolume());
+    var muted = await ReadPlaybackSamplesAsync(loader.Parse("""{ "announcementVolumePercent": 0 }""").GetAnnouncementVolume());
 
     True(full.Positive > 0 && full.Negative < 0, "Full volume must preserve both sample polarities.");
     True(Math.Abs(full.Positive - 2 * half.Positive) <= 1, "Half volume must halve positive amplitude.");
@@ -1772,6 +2795,24 @@ static async Task ScalesWindowsPlaybackVolumeAsync()
             await playback.WaitAsync(TimeSpan.FromSeconds(2));
         }
     }
+}
+
+static async Task AudioTestPreservesMutedPlaybackAsync()
+{
+    var preview = new StubWavePlayer { CompleteOnPlay = true };
+    var captured = new StubWavePlayer { CompleteOnPlay = true };
+    var devices = new Queue<StubWavePlayer>([preview, captured]);
+    var output = new DefaultWindowsAudioOutput(() => devices.Dequeue(), volume: 0f);
+    var speech = new SynthesizedSpeech(new[] { 0.5f }, 22_050);
+
+    await output.PlayAtVolumeAsync(speech, volume: 0.5f);
+    await output.PlayAsync(speech);
+
+    var sample = new byte[2];
+    Equal(2, preview.Source!.Read(sample, 0, sample.Length), "The preview must reach the PCM output.");
+    True(BinaryPrimitives.ReadInt16LittleEndian(sample) > 0, "The preview may use the configured audible volume.");
+    Equal(2, captured.Source!.Read(sample, 0, sample.Length), "Captured playback must still reach the output afterward.");
+    Equal((short)0, BinaryPrimitives.ReadInt16LittleEndian(sample), "A preview must not change captured playback volume.");
 }
 
 static void RejectsInvalidPlaybackVolume()
@@ -1836,7 +2877,7 @@ static async Task PlayFaberPreviewAsync(string modelDirectory, float volume, Tim
     Console.CancelKeyPress += Cancel;
     try
     {
-        using var speech = new FaberSpeechEngine(modelDirectory);
+        using var speech = new PiperSpeechEngine(modelDirectory);
         var clock = TimeProvider.System;
         var queue = new AnnouncementQueue(capacity: 1, clock);
         var player = new AnnouncementQueuePlayer(queue, speech, new DefaultWindowsAudioOutput(volume), startDelay);
@@ -1860,7 +2901,7 @@ static void VerifyFaberSynthesis(string modelDirectory, bool warmUp)
 {
     var utterance = FaberTestUtterance();
     var elapsed = Stopwatch.StartNew();
-    using var speech = new FaberSpeechEngine(modelDirectory);
+    using var speech = new PiperSpeechEngine(modelDirectory);
     var initialization = elapsed.Elapsed;
     if (warmUp)
     {
@@ -1947,6 +2988,12 @@ static void FormatsPasswordCallUtterance()
         "tê, esse, tê, zero, zero, um, dirija-se para SALA 1.",
         CallUtteranceFormatter.Format(call),
         "Each password character must be spelled separately.");
+
+    var template = new AnnouncementTemplate("Dirija-se para {destino}. Senha {identificação}.");
+    Equal(
+        "Dirija-se para SALA 1. Senha tê, esse, tê, zero, zero, um.",
+        CallUtteranceFormatter.Format(call with { Destination = "SALA 1." }, template: template),
+        "A custom template must preserve password spelling and avoid a second period.");
 }
 
 static void RejectsIncompleteUtterance()
@@ -3683,9 +4730,157 @@ static void UsesSafeConfigurationDefaults()
     var configuration = new MonitoringConfigurationLoader().Parse("{}");
 
     Equal(1, configuration.SchemaVersion, "The safe schema version was not applied.");
+    Equal(MonitoringConfiguration.TestProfile, configuration.Profile, "Existing test configurations must remain usable.");
     Equal(1920, configuration.RequiredWidth, "The safe width was not applied.");
     Equal(1080, configuration.RequiredHeight, "The safe height was not applied.");
     Equal(5d, configuration.FramesPerSecond, "The safe frame rate was not applied.");
+    True(configuration.CreateOcrLayout() is null, "Visual-only configurations must remain valid without OCR regions.");
+    True(configuration.AnnouncementDelayMilliseconds is null, "The delay must remain unspecified in existing configurations.");
+    Equal(1f, configuration.GetAnnouncementVolume(), "Existing configurations must keep full announcement amplitude.");
+    Equal(1d, configuration.AnnouncementSpeed, "Existing configurations must keep the standard speech speed.");
+    True(configuration.CreateDestinationPronunciationMap() is null, "Existing configurations must not require destination mappings.");
+    True(configuration.CreateAnnouncementTemplate() is null, "Existing configurations must keep the default announcement.");
+}
+
+static void MeasuresProcessResources()
+{
+    var clock = new ManualTimestampProvider();
+    (TimeSpan CpuTime, long PrivateBytes)? counters = (TimeSpan.FromSeconds(10), 100_000_000);
+    var monitor = new ProcessResourceMonitor(() => counters, clock, processorCount: 4);
+
+    True(monitor.Read() is { AverageCpuPercent: null }, "No CPU average exists before time has elapsed.");
+
+    clock.Advance(TimeSpan.FromSeconds(2));
+    counters = (TimeSpan.FromSeconds(12), 150_000_000);
+    Equal(new ProcessResourceUsage(TimeSpan.FromSeconds(2), 25, 150_000_000), monitor.Read()!.Value,
+        "Two CPU seconds over two elapsed seconds consume a quarter of four processors.");
+
+    counters = null;
+    True(monitor.Read() is null, "An unavailable sample must not be reported as zero usage.");
+
+    clock.Advance(TimeSpan.FromSeconds(6));
+    counters = (TimeSpan.FromSeconds(14), 140_000_000);
+    Equal(new ProcessResourceUsage(TimeSpan.FromSeconds(8), 12.5, 140_000_000), monitor.Read()!.Value,
+        "The CPU baseline stays fixed and private memory reflects the latest sample.");
+}
+
+static void SamplesPeakPrivateMemory()
+{
+    var clock = new ManualTimestampProvider();
+    (TimeSpan CpuTime, long PrivateBytes)? counters = (TimeSpan.Zero, 100_000_000);
+    var reads = 0;
+    var monitor = new ProcessResourceMonitor(() =>
+    {
+        reads++;
+        return counters;
+    }, clock, processorCount: 4);
+
+    Equal(100_000_000L, monitor.PeakPrivateMemoryBytes!.Value, "Include the initial memory reading.");
+    counters = (TimeSpan.FromSeconds(1), 150_000_000);
+    clock.Advance(Ms(4_999));
+    monitor.SampleIfDue();
+    Equal(1, reads, "Avoid sampling again before five seconds have elapsed.");
+
+    clock.Advance(Ms(1));
+    monitor.SampleIfDue();
+    Equal(2, reads, "Sample at the five-second boundary.");
+    Equal(150_000_000L, monitor.PeakPrivateMemoryBytes!.Value, "Keep the highest memory reading.");
+
+    counters = null;
+    clock.Advance(Ms(5_000));
+    monitor.SampleIfDue();
+    monitor.SampleIfDue();
+    Equal(3, reads, "A failed sample must still respect the sampling interval.");
+
+    counters = (TimeSpan.FromSeconds(2), 120_000_000);
+    Equal(120_000_000L, monitor.Read()!.Value.PrivateMemoryBytes, "Show the current reading at the end of the session.");
+    Equal(150_000_000L, monitor.PeakPrivateMemoryBytes!.Value, "Preserve the peak after a failure or a lower final reading.");
+}
+
+static void ReadsCurrentProcessMemory()
+{
+    var sample = ProcessResourceMonitor.Start().Read();
+    True(sample is { PrivateMemoryBytes: > 0 }, "The current Windows process reports private bytes.");
+}
+
+static async Task StartupWaitsForPanelAsync()
+{
+    var monitor = new DisplayMonitor("MONITOR DE TESTE", new ScreenRegion(0, 0, 192, 108), isPrimary: true);
+    var empty = SolidFrame(192, 108, 255, 255, 255);
+    var dashboard = DashboardFrame();
+    var capture = new StubScreenPixelCapture(index => index == 1 ? empty : dashboard);
+    var selector = new PanelMonitorSelector(
+        new StubDisplayMonitorProvider(monitor),
+        capture,
+        new PanelLayoutRecognizer(new PanelLayoutRecognizerOptions { RequiredWidth = 192, RequiredHeight = 108 }));
+    var clock = new ManualTimestampProvider(suspendTimers: true);
+    var waiting = selector.WaitForPanelAsync(clock: clock);
+
+    False(waiting.IsCompleted, "Startup must wait if the desktop is visible before the panel opens.");
+    Equal(TimeSpan.FromSeconds(2), clock.LastTimerDelay.GetValueOrDefault(), "Startup must wait between scans.");
+    clock.FireSuspendedTimer();
+    var selection = await waiting.WaitAsync(TimeSpan.FromSeconds(2));
+    Equal(PanelMonitorSelectionStatus.Selected, selection.Status, "Startup must proceed when one panel appears.");
+    Equal(monitor, selection.Monitor!, "Startup must use the monitor selected by the ordinary detector.");
+    Equal(2, capture.InvocationCount, "Only the failed and successful scans should be needed.");
+}
+
+static async Task CancelsStartupPanelWaitAsync()
+{
+    var selector = new PanelMonitorSelector(
+        new StubDisplayMonitorProvider(),
+        new StubScreenPixelCapture(),
+        new PanelLayoutRecognizer());
+    var clock = new ManualTimestampProvider(suspendTimers: true);
+    using var cancellation = new CancellationTokenSource();
+    var waiting = selector.WaitForPanelAsync(cancellation.Token, clock);
+
+    False(waiting.IsCompleted, "Startup must wait while Windows exposes no monitors.");
+    cancellation.Cancel();
+    try
+    {
+        await waiting.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+    catch (OperationCanceledException) when (waiting.IsCanceled)
+    {
+    }
+
+    True(waiting.IsCanceled, "Cancellation must interrupt the startup wait.");
+}
+
+static void PlacesStatusWindowOutsidePanel()
+{
+    var panel = new System.Drawing.Rectangle(0, 0, 1920, 1080);
+    var panelWorkArea = new System.Drawing.Rectangle(0, 0, 1920, 1040);
+    var otherWorkArea = new System.Drawing.Rectangle(-1280, 0, 1280, 980);
+    var smallArea = new System.Drawing.Rectangle(1920, 0, 320, 240);
+
+    True(PanelStatusWindow.SelectWindowBounds(panel, [panelWorkArea, smallArea]) is null,
+        "The window must stay closed if all work areas overlap the panel or are too small.");
+    var selected = PanelStatusWindow.SelectWindowBounds(panel, [panelWorkArea, smallArea, otherWorkArea]);
+    True(selected is { } bounds && otherWorkArea.Contains(bounds) && !panel.IntersectsWith(bounds),
+        "The window must fit entirely on the secondary monitor, including monitors with negative coordinates.");
+}
+
+static void RestrictsAudioTestsToTestProfile()
+{
+    var loader = new MonitoringConfigurationLoader();
+    var test = loader.Parse("""{ "profile": "test" }""");
+    var production = loader.Parse("""{ "profile": "production" }""");
+
+    test.RequireTestProfile();
+    Equal(MonitoringConfiguration.ProductionProfile, production.Profile, "Production must be a valid profile for silent diagnostics.");
+    Throws<ConfigurationException>(
+        production.RequireTestProfile,
+        "The production profile must refuse audio tests.");
+    production.RequirePilotProfile();
+    Throws<ConfigurationException>(test.RequirePilotProfile, "The supervised pilot must require an explicit production profile.");
+    Throws<ConfigurationException>(
+        () => loader.Parse("""{ "profile": "pilot" }"""),
+        "An unknown profile must not enable audio tests.");
+    Throws<ConfigurationException>(
+        () => loader.Parse("""{ "profile": 0 }"""),
+        "A numeric profile must not enable audio tests.");
 }
 
 static void LoadsValidMonitoringConfiguration()
@@ -3696,11 +4891,112 @@ static void LoadsValidMonitoringConfiguration()
           "schemaVersion": 1,
           "requiredWidth": 1920,
           "requiredHeight": 1080,
-          "framesPerSecond": 8
+          "framesPerSecond": 8,
+          "announcementDelayMilliseconds": 1500
         }
         """);
 
     Equal(8d, configuration.FramesPerSecond, "The configured frame rate was not loaded.");
+    Equal(1500, configuration.AnnouncementDelayMilliseconds!.Value, "The delay must be loaded in milliseconds.");
+}
+
+static void SavesOnlyOperationalAudioSettings()
+{
+    const string original = """
+        {
+          "schemaVersion": 1,
+          "profile": "production",
+          "announcementDelayMilliseconds": 2500,
+          "AnnouncementVolumePercent": 80,
+          "AnnouncementSpeed": 1.1,
+          "destinationPronunciations": { "SALA EXTRA": "sala extra" }
+        }
+        """;
+    var directory = Directory.CreateTempSubdirectory("VerboEmTela-audio-settings-");
+    var path = Path.Combine(directory.FullName, "monitoring.json");
+    try
+    {
+        File.WriteAllText(path, original);
+        var editor = new MonitoringConfigurationEditor();
+        const string alternate = "pt_BR-alternativa-medium";
+        editor.SaveAudioSettings(path, 40, 1.35m, alternate);
+
+        var reloaded = new MonitoringConfigurationLoader().LoadFile(path);
+        Equal(40, reloaded.AnnouncementVolumePercent, "Apply the saved volume on the next load.");
+        Equal(1.35d, reloaded.AnnouncementSpeed, "Apply the saved speed on the next load.");
+        True(reloaded.AnnouncementVoiceId == alternate, "Load the saved voice on the next run.");
+        var saved = File.ReadAllText(path);
+        var expected = JsonNode.Parse(original)!.AsObject();
+        expected.Remove("AnnouncementVolumePercent");
+        expected.Remove("AnnouncementSpeed");
+        expected["announcementVolumePercent"] = 40;
+        expected["announcementSpeed"] = 1.35m;
+        expected["announcementVoiceId"] = alternate;
+        True(JsonNode.DeepEquals(expected, JsonNode.Parse(saved)), "Preserve every field except the audio edits.");
+
+        Throws<ConfigurationException>(() => editor.SaveAudioSettings(path, 101, 1.35m), "Reject out-of-range values.");
+        Throws<ConfigurationException>(() => editor.SaveAudioSettings(path, 40, 1.35m, " "), "Reject a blank voice ID.");
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Throws<ConfigurationException>(() => editor.SaveAudioSettings(path, 60, 1.35m), "Report a sharing failure without replacing the file.");
+        }
+
+        Equal(saved, File.ReadAllText(path), "Keep the saved configuration after a failed write.");
+        SequenceEqual(new[] { path }, Directory.GetFiles(directory.FullName), "Clean up the staged file on success or failure.");
+    }
+    finally
+    {
+        File.Delete(path);
+        directory.Delete();
+    }
+}
+
+static void SavesDestinationPronunciationEdits()
+{
+    var path = Path.GetTempFileName();
+    try
+    {
+        File.WriteAllText(path, """
+            {
+              "profile": "production",
+              "DestinationPronunciations": { "SALA 2": "sala dois", "SALA 3": "sala três" },
+              "announcementVolumePercent": 80
+            }
+            """);
+        var loader = new MonitoringConfigurationLoader();
+        var editor = new MonitoringConfigurationEditor();
+        var baseline = loader.LoadFile(path).DestinationPronunciations;
+        editor.SaveAudioSettings(path, 55, 1.15m);
+        var audioChanged = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        var edits = new[] { KeyValuePair.Create("SALA EXTRA", "sala extra"), KeyValuePair.Create("SALA 3", "consultório três") };
+        editor.SaveDestinationPronunciations(path, baseline, edits);
+
+        var saved = File.ReadAllText(path);
+        audioChanged.Remove("DestinationPronunciations");
+        audioChanged["destinationPronunciations"] = new JsonObject { ["SALA EXTRA"] = "sala extra", ["SALA 3"] = "consultório três" };
+        True(JsonNode.DeepEquals(audioChanged, JsonNode.Parse(saved)), "Apply only destination edits and retain the latest audio changes.");
+
+        var reloaded = loader.LoadFile(path);
+        var map = reloaded.CreateDestinationPronunciationMap();
+        var call = new DetectedCall("ATENDIMENTO", IdentityKind.Name, "PESSOA FICTÍCIA", "Sala 3", TimeSpan.Zero);
+        Equal("PESSOA FICTÍCIA, dirija-se para consultório três.", CallUtteranceFormatter.Format(call, map),
+            "Use the saved pronunciation in an announcement.");
+        Equal("PESSOA FICTÍCIA, dirija-se para SALA 9.", CallUtteranceFormatter.Format(call with { Destination = "SALA 9" }, map),
+            "Destinations outside the configured mappings can still be announced.");
+
+        Throws<ConfigurationException>(() => editor.SaveDestinationPronunciations(path, baseline, []), "Reject stale edits to the same map.");
+        Throws<ConfigurationException>(() => editor.SaveDestinationPronunciations(path, reloaded.DestinationPronunciations,
+            [KeyValuePair.Create("SALA 3", "sala três"), KeyValuePair.Create(" sala  3 ", "consultório três")]), "Reject equivalent keys.");
+        Throws<ConfigurationException>(() => editor.SaveDestinationPronunciations(path, reloaded.DestinationPronunciations,
+            [KeyValuePair.Create("SALA 3", " ")]), "Reject an incomplete mapping.");
+        Equal(saved, File.ReadAllText(path), "Rejected changes must preserve the file.");
+        editor.SaveDestinationPronunciations(path, reloaded.DestinationPronunciations, []);
+        True(loader.LoadFile(path).DestinationPronunciations is { Count: 0 }, "Allow the operator to clear every mapping.");
+    }
+    finally
+    {
+        File.Delete(path);
+    }
 }
 
 static void RejectsUnsafeMonitoringConfiguration()
@@ -3723,8 +5019,232 @@ static void RejectsUnsafeMonitoringConfiguration()
         () => loader.Parse("""{ "framesPerSecond": 5, "framePerSecond": 6 }"""),
         "An unknown property must be rejected.");
     Throws<ConfigurationException>(
+        () => loader.Parse("""{ "announcementDelayMilliseconds": -1 }"""),
+        "A negative announcement delay must be rejected.");
+    Throws<ConfigurationException>(
+        () => loader.Parse("""{ "announcementDelayMilliseconds": 0.5 }"""),
+        "The delay must be a whole number of milliseconds.");
+    Throws<ConfigurationException>(
+        () => loader.Parse("""{ "announcementVolumePercent": -1 }"""),
+        "A negative announcement volume must be rejected.");
+    Throws<ConfigurationException>(
+        () => loader.Parse("""{ "announcementVolumePercent": 101 }"""),
+        "An announcement volume over 100 percent must be rejected.");
+    Throws<ConfigurationException>(
+        () => loader.Parse("""{ "announcementVolumePercent": 0.5 }"""),
+        "The volume must be a whole percentage.");
+    Throws<ConfigurationException>(
+        () => loader.Parse("""{ "announcementSpeed": 0.49 }"""),
+        "An announcement speed below the Faber range must be rejected.");
+    Throws<ConfigurationException>(
+        () => loader.Parse("""{ "announcementSpeed": 2.01 }"""),
+        "An announcement speed above the Faber range must be rejected.");
+    Throws<ConfigurationException>(
+        () => loader.Parse("""{ "announcementSpeed": 1e400 }"""),
+        "A non-finite announcement speed must be rejected.");
+    Throws<ConfigurationException>(
         () => loader.Parse("{ invalid json"),
         "Malformed JSON must be rejected.");
+}
+
+static void RejectsInvalidConfiguredDestinationPronunciations()
+{
+    var loader = new MonitoringConfigurationLoader();
+    var invalidMappings = new[]
+    {
+        """{ "SALA 3": "sala três", "SALA 3": "sala quatro" }""",
+        """{ "SALA 3": "sala três", " sala  3 ": "sala quatro" }""",
+        """{ " ": "sala três" }""",
+        """{ "SALA 3": " " }""",
+        """{ "SALA 3": null }""",
+        """{ "SALA 3": "sala..." }""",
+    };
+
+    foreach (var map in invalidMappings)
+    {
+        Throws<ConfigurationException>(
+            () => loader.Parse($$"""{ "destinationPronunciations": {{map}} }"""),
+            $"An invalid configured pronunciation was accepted: {map}");
+    }
+}
+
+static void RejectsInvalidAnnouncementTemplates()
+{
+    var loader = new MonitoringConfigurationLoader();
+    foreach (var template in new[]
+    {
+        " ",
+        "Atenção, {identificação}.",
+        "Dirija-se a {destino}.",
+        "{identificação}, vá para {destino} às {hora}.",
+        "{identificação}, vá para {{destino}}.",
+        "{identificação}, vá para {destino}. {desti{identificação}no}",
+        "{identificação}\0, vá para {destino}.",
+    })
+    {
+        var json = JsonSerializer.Serialize(new { announcementTemplate = template });
+        Throws<ConfigurationException>(
+            () => loader.Parse(json),
+            "An announcement template must preserve both call fields and use valid placeholders.");
+    }
+}
+
+static void LoadsConfiguredOcrRegions()
+{
+    var configuration = new MonitoringConfigurationLoader().Parse(
+        MonitoringJsonWithOcr("""{ "left": 1140, "top": 950, "width": 780, "height": 130 }"""));
+    var layout = configuration.CreateOcrLayout();
+
+    NotNull(layout, "A full set of configured regions must produce a call layout.");
+    Equal(new FrameRegion(0, 0, 680, 110), layout.Sector, "Zero offsets must be accepted for the sector.");
+    Equal(new FrameRegion(40, 340, 1300, 130), layout.Name, "The identity region must match the configuration.");
+    Equal(new FrameRegion(1430, 340, 400, 130), layout.Password, "The password region must match the configuration.");
+    Equal(new FrameRegion(1140, 950, 780, 130), layout.Destination, "A region may extend to the right and bottom frame edges.");
+}
+
+static void RejectsInvalidOcrRegions()
+{
+    var loader = new MonitoringConfigurationLoader();
+    Throws<ConfigurationException>(
+        () => loader.Parse("""{ "ocrRegions": {} }"""),
+        "If OCR regions are configured, all four fields are required.");
+
+    var invalidDestinations = new[]
+    {
+        "null",
+        """{ "left": 0, "width": 100, "height": 100 }""",
+        """{ "left": -1, "top": 0, "width": 100, "height": 100 }""",
+        """{ "left": 0, "top": 0, "width": 0, "height": 100 }""",
+        """{ "left": 1800, "top": 0, "width": 121, "height": 100 }""",
+        """{ "left": 0, "top": 1000, "width": 100, "height": 81 }""",
+        """{ "left": 2147483647, "top": 0, "width": 100, "height": 100 }""",
+        """{ "left": 0, "top": 0, "width": 100, "height": 100, "extra": 1 }""",
+    };
+
+    foreach (var destination in invalidDestinations)
+    {
+        Throws<ConfigurationException>(
+            () => loader.Parse(MonitoringJsonWithOcr(destination)),
+            $"Invalid OCR destination region was accepted: {destination}");
+    }
+}
+
+static string MonitoringJsonWithOcr(string destination) =>
+    $$"""
+    {
+      "ocrRegions": {
+        "sector": { "left": 0, "top": 0, "width": 680, "height": 110 },
+        "name": { "left": 40, "top": 340, "width": 1300, "height": 130 },
+        "password": { "left": 1430, "top": 340, "width": 400, "height": 130 },
+        "destination": {{destination}}
+      }
+    }
+    """;
+
+static async Task DetectsScreenCallUsingConfiguredOcrAsync(bool withPlayback = false)
+{
+    var configuration = SyntheticScreenConfiguration();
+    var regions = configuration.CreateOcrLayout();
+    NotNull(regions, "The configuration must provide regions for the OCR pipeline.");
+    var width = configuration.RequiredWidth;
+    var height = configuration.RequiredHeight;
+    var expected = SyntheticCallMatrix.Create()[0];
+    var call = SyntheticOcrScreenCall(expected, width, height);
+    var dashboard = SyntheticOcrScreenDashboard(width, height);
+    var clock = new ManualTimestampProvider();
+    var capture = new StubScreenPixelCapture(index =>
+    {
+        clock.Advance(Ms(300));
+        return index == 2 ? dashboard : call;
+    });
+    var source = new ScreenFrameSource(capture, new ScreenFrameSourceOptions
+    {
+        Region = new ScreenRegion(0, 0, width, height),
+        FramesPerSecond = configuration.FramesPerSecond,
+    }, clock);
+    using var reader = new TesseractOcrRegionReader(
+        Path.Combine(AppContext.BaseDirectory, "tessdata"),
+        Path.Combine(AppContext.BaseDirectory, "tessdata_best"));
+    var processor = new CallFrameProcessor(new PanelLayoutRecognizer(), new CallRegionTextExtractor(regions, reader));
+    if (withPlayback)
+    {
+        var speech = new StubSpeechEngine(() => new SynthesizedSpeech(new[] { 0.5f }, 22_050));
+        var output = new StubAudioOutput();
+        var completedPlayback = new TaskCompletionSource<AnnouncementPlaybackResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var armedStates = new List<bool>();
+        var session = new AnnouncementSessionRunner(processor, speech, output, queueCapacity: 8, clock: clock);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        await session.RunAsync(
+            new ScriptedFrameSource(ReadUntilPlaybackCompletes),
+            deadline.Token,
+            onPlaybackResult: result => completedPlayback.SetResult(result),
+            onPanelArmedChanged: armed => armedStates.Add(armed));
+
+        SequenceEqual(new[] { true }, armedStates, "Only the dashboard may arm the session when it starts on a call.");
+        Equal(AnnouncementPlaybackResult.Played, await completedPlayback.Task, "The callback must report completed audio.");
+        Equal(1, output.PlayCount, "Only the new stable call may reach playback.");
+        Equal($"{expected.Name}, dirija-se para {expected.Destination}.", speech.LastText!, "Screen OCR must provide the correct announcement.");
+        return;
+
+        async IAsyncEnumerable<CapturedFrame> ReadUntilPlaybackCompletes([EnumeratorCancellation] CancellationToken token)
+        {
+            await foreach (var frame in source.ReadFramesAsync(token))
+            {
+                yield return frame;
+                if (capture.InvocationCount == 6)
+                {
+                    break;
+                }
+            }
+
+            await completedPlayback.Task.WaitAsync(token);
+        }
+    }
+
+    var runner = new FrameProcessingRunner(processor);
+    var results = await TakeAsync(runner.RunAsync(source), count: 6);
+
+    Equal(FrameProcessingStatus.IgnoredUntilDashboard, results[0].Status, "The initial full-screen content must be ignored.");
+    Equal(FrameProcessingStatus.DashboardObserved, results[1].Status, "The dashboard must arm the OCR diagnostic.");
+    Equal(1, results.Count(result => result.Status is FrameProcessingStatus.CallDetected), "A stable call must be recorded once.");
+    var detected = results[4].DetectedCall;
+    NotNull(detected, "The third stable sample must confirm the call.");
+    Equal(expected.Sector!, detected.Sector, "The configured sector crop must be used.");
+    Equal(expected.Name!, detected.Identity, "The configured name crop must be used.");
+    Equal(expected.Destination!, detected.Destination, "The configured destination crop must be used.");
+}
+
+static MonitoringConfiguration SyntheticScreenConfiguration() =>
+    new MonitoringConfigurationLoader().Parse(
+        """
+        {
+          "ocrRegions": {
+            "sector": { "left": 0, "top": 220, "width": 900, "height": 120 },
+            "name": { "left": 0, "top": 340, "width": 1400, "height": 190 },
+            "password": { "left": 1400, "top": 340, "width": 520, "height": 120 },
+            "destination": { "left": 0, "top": 530, "width": 1400, "height": 120 }
+          }
+        }
+        """);
+
+static Rgb24Frame SyntheticOcrScreenCall(SyntheticCallCase call, int width, int height)
+{
+    var pixels = FilledPixels(width, height, 255, 255, 255);
+    SyntheticCallOcrFixture(call).Frame.PixelData.CopyTo(pixels.AsMemory(width * 220 * 3));
+    FillCenteredGreenBand(pixels, width, top: 120, height: 44, widthRatio: 0.9);
+    return new Rgb24Frame(width, height, pixels);
+}
+
+static Rgb24Frame SyntheticOcrScreenDashboard(int width, int height)
+{
+    var pixels = FilledPixels(width, height, 255, 255, 255);
+    foreach (var top in new[] { 120, 450, 760 })
+    {
+        FillCenteredGreenBand(pixels, width, top, height: 44, widthRatio: 0.9);
+    }
+
+    return new Rgb24Frame(width, height, pixels);
 }
 
 static void FollowsValidApplicationStateTransitions()
@@ -4005,6 +5525,119 @@ static void ProcessesSyntheticCallMatrix()
     }
 }
 
+static async Task VerifyIntegratedCallMatrixAsync()
+{
+    var configuration = SyntheticScreenConfiguration();
+    var width = configuration.RequiredWidth;
+    var height = configuration.RequiredHeight;
+    var dashboard = SyntheticOcrScreenDashboard(width, height);
+    var invalid = SolidFrame(width, height, 30, 30, 30);
+    var regions = configuration.CreateOcrLayout()!;
+    using var reader = new TesseractOcrRegionReader(
+        Path.Combine(AppContext.BaseDirectory, "tessdata"),
+        Path.Combine(AppContext.BaseDirectory, "tessdata_best"));
+    var processor = new CallFrameProcessor(new PanelLayoutRecognizer(), new CallRegionTextExtractor(regions, reader));
+    var clock = new ManualTimestampProvider();
+    clock.Advance(Ms(4_000));
+    var queue = new AnnouncementQueue(capacity: 8, clock);
+    var pronunciation = new DestinationPronunciationMap([KeyValuePair.Create("CONSULT. 03", "consultório três")]);
+    var monitor = new AnnouncementMonitoringRunner(processor, queue, pronunciation);
+    var speech = new StubSpeechEngine(() => new SynthesizedSpeech(new[] { 0.5f }, 22_050));
+    var output = new StubAudioOutput();
+    var player = new AnnouncementQueuePlayer(queue, speech, output);
+    var matrix = SyntheticCallMatrix.Create();
+    var misses = new List<string>();
+    var detectable = 0;
+    var detected = 0;
+    var recallBaselines = 0;
+    var recallsPlayed = 0;
+
+    foreach (var testCase in matrix)
+    {
+        var targetFrame = testCase.Kind is SyntheticEventKind.InvalidScreen
+            ? invalid
+            : SyntheticOcrScreenCall(testCase, width, height);
+        var setup = testCase.Kind switch
+        {
+            SyntheticEventKind.RecallAfterDashboard => testCase,
+            SyntheticEventKind.RapidConsecutiveCall => testCase with
+            {
+                Name = "PESSOA FICTÍCIA ANTERIOR",
+                Destination = "SALA 1",
+            },
+            _ => null,
+        };
+        var frames = new List<Rgb24Frame> { dashboard };
+        if (setup is not null)
+        {
+            var setupFrame = ReferenceEquals(setup, testCase) ? targetFrame : SyntheticOcrScreenCall(setup, width, height);
+            frames.AddRange(Enumerable.Repeat(setupFrame, 4));
+            if (testCase.Kind is SyntheticEventKind.RecallAfterDashboard)
+            {
+                frames.Add(dashboard);
+            }
+        }
+
+        var targetIndex = frames.Count;
+        frames.AddRange(Enumerable.Repeat(targetFrame, 4));
+        var source = new FrameSequenceSource(frames.Select((frame, index) => StampFrame(frame, index * 300, clock)));
+        var setupText = setup is null ? null : ExpectedUtterance(setup);
+        var targetText = testCase.ExpectedOutcome is SyntheticExpectedOutcome.Detect ? ExpectedUtterance(testCase) : null;
+        var played = new HashSet<bool>();
+        var sampleIndex = 0;
+
+        await foreach (var result in monitor.RunAsync(source))
+        {
+            var isTarget = sampleIndex++ >= targetIndex;
+            if (result.EnqueueResult is not { } admission)
+            {
+                continue;
+            }
+
+            var expectedText = isTarget ? targetText : setupText;
+            NotNull(expectedText, $"{testCase.Id} must not announce an incomplete or invalid presentation.");
+            True(played.Add(isTarget), $"{testCase.Id} must not emit a duplicate within one presentation.");
+            Equal(AnnouncementEnqueueResult.Accepted, admission, $"{testCase.Id} must preserve a valid admission.");
+            Equal(AnnouncementPlaybackResult.Played, await player.PlayNextAsync(), $"{testCase.Id} must reach the simulated audio output.");
+            Equal(expectedText, speech.LastText!, $"{testCase.Id} must preserve association and wording.");
+        }
+
+        if (targetText is not null)
+        {
+            detectable++;
+            if (played.Contains(true))
+            {
+                detected++;
+            }
+            else
+            {
+                misses.Add(testCase.Id);
+            }
+        }
+
+        if (testCase.Kind is SyntheticEventKind.RecallAfterDashboard && played.Contains(false))
+        {
+            recallBaselines++;
+            True(played.Contains(true), $"{testCase.Id} must repeat an observed call after its return to the dashboard.");
+            recallsPlayed++;
+        }
+    }
+
+    Equal(100, matrix.Count, "The integrated check must cover the entire 100-case matrix.");
+    Equal((long)output.PlayCount, queue.Statistics.Played, "The queue and simulated device must report the same total.");
+    Console.WriteLine($"Matriz integrada — {detected}/{detectable} chamadas esperadas reproduzidas ({detected / (double)detectable:P2}).");
+    Console.WriteLine($"Casos inválidos ou incompletos rejeitados: {matrix.Count - detectable}.");
+    Console.WriteLine($"Rechamadas após uma apresentação reconhecida: {recallsPlayed}/{recallBaselines}.");
+    Console.WriteLine($"Chamadas esperadas sem reprodução: {(misses.Count == 0 ? "nenhuma" : string.Join(", ", misses))}.");
+
+    static string ExpectedUtterance(SyntheticCallCase testCase)
+    {
+        var destination = testCase.Destination == "CONSULT. 03" ? "consultório três" : testCase.Destination!;
+        return CallUtteranceFormatter.Format(new DetectedCall(
+            testCase.Sector!, testCase.ExpectedIdentityKind!.Value, testCase.ExpectedIdentity!, destination, TimeSpan.Zero));
+    }
+}
+
 static void ValidatesVideoEvidenceMetadata()
 {
     var evidencePath = Path.Combine(
@@ -4110,6 +5743,127 @@ static void ValidatesVideoLayoutEvidence()
         manifest.Runs.Zip(manifest.Runs.Skip(1))
             .All(pair => pair.First.EndMilliseconds < pair.Second.StartMilliseconds),
         "Layout evidence runs must be chronological and non-overlapping.");
+}
+
+static void ValidatesVideoExpectations()
+{
+    var directory = Directory.CreateTempSubdirectory("VerboEmTela-video-expectations-");
+    var video = Path.Combine(directory.FullName, "video-fixture");
+    var reference = Path.Combine(directory.FullName, "esperado.json");
+    try
+    {
+        var videoBytes = "video sintético para testar o vínculo"u8.ToArray();
+        File.WriteAllBytes(video, videoBytes);
+        var hash = Convert.ToHexString(SHA256.HashData(videoBytes)).ToLowerInvariant();
+        var valid = $$"""
+            {
+              "schemaVersion": 1,
+              "videoSha256": "{{hash}}",
+              "occurrences": [
+                { "startMilliseconds": 100, "endMilliseconds": 1200, "identityKind": "name",
+                  "identity": "  PESSOA  FICTI\u0301CIA ", "destination": " SALA EXTRA " },
+                { "startMilliseconds": 1200, "endMilliseconds": 2400, "identityKind": "name",
+                  "identity": "PESSOA FICTÍCIA", "destination": "SALA EXTRA" },
+                { "startMilliseconds": 3000, "endMilliseconds": 3500, "identityKind": "password",
+                  "identity": "AB007", "destination": "RECEPÇÃO 2" }
+              ]
+            }
+            """;
+
+        var loaded = Load(valid);
+        Equal(3, loaded.Occurrences.Length, "Keep two occurrences with the same identity and destination in their own windows.");
+        Equal(loaded.Occurrences[0].EndMilliseconds, loaded.Occurrences[1].StartMilliseconds, "Adjacent windows may share a boundary.");
+        Equal("PESSOA FICTÍCIA", loaded.Occurrences[0].Identity, "Apply the same Unicode and whitespace normalization used by OCR.");
+        Equal("SALA EXTRA", loaded.Occurrences[0].Destination, "Retain the visible destination rather than applying speech mappings.");
+        Equal(IdentityKind.Password, loaded.Occurrences[2].IdentityKind, "Load the expected identity type.");
+        Equal("AB007", loaded.Occurrences[2].Identity, "Preserve the original password, including its zeroes.");
+        Equal(0, Load($$"""{ "schemaVersion": 1, "videoSha256": "{{hash}}", "occurrences": [] }""").Occurrences.Length,
+            "Allow a video with no expected calls.");
+
+        Reject(valid.Replace("1200, \"endMilliseconds\": 2400", "1199, \"endMilliseconds\": 2400", StringComparison.Ordinal), "sem sobreposição");
+        Reject(valid.Replace("3000, \"endMilliseconds\": 3500", "3000, \"endMilliseconds\": 3000", StringComparison.Ordinal), "janela positiva");
+        Reject(valid.Replace("\"password\"", "1", StringComparison.Ordinal), "formato esperado");
+        Reject(valid.Replace("AB007", "AB 007", StringComparison.Ordinal), "identificação e um destino válidos");
+        Reject(valid.Replace("RECEPÇÃO 2", "RECEPÇÃO...", StringComparison.Ordinal), "identificação e um destino válidos");
+        Reject(valid.Replace("\"schemaVersion\": 1", "\"schemaVersion\": 1, \"schemaVersion\": 1", StringComparison.Ordinal), "formato esperado");
+        Reject(valid.Replace("\"destination\": \" SALA EXTRA \"", "\"VALOR_RESERVADO\": \"SALA EXTRA\"", StringComparison.Ordinal), "formato esperado");
+        Reject(valid.Replace(hash, new string('0', 64), StringComparison.Ordinal), "não corresponde ao vídeo");
+
+        VideoExpectations Load(string json)
+        {
+            File.WriteAllText(reference, json);
+            return VideoExpectationsLoader.LoadAsync(video, reference).GetAwaiter().GetResult();
+        }
+
+        void Reject(string json, string diagnostic)
+        {
+            try
+            {
+                _ = Load(json);
+            }
+            catch (ConfigurationException exception)
+            {
+                True(exception.Message.Contains(diagnostic, StringComparison.Ordinal), "Explain the reference rejection without repeating its contents.");
+                False(exception.ToString().Contains("VALOR_RESERVADO", StringComparison.Ordinal), "Do not expose keys derived from the input, even in the exception chain.");
+                return;
+            }
+
+            throw new InvalidOperationException("An invalid video reference was accepted.");
+        }
+    }
+    finally
+    {
+        File.Delete(video);
+        File.Delete(reference);
+        directory.Delete();
+    }
+}
+
+static void ComparesVideoOccurrences()
+{
+    var comparison = new VideoOccurrenceComparison([
+        Window(100, 200, IdentityKind.Name),
+        Window(200, 300, IdentityKind.Name),
+        Window(400, 500, IdentityKind.Name),
+        Window(600, 700, IdentityKind.Password, "AB007"),
+        Window(800, 900, IdentityKind.Name),
+        Window(1_000, 1_100, IdentityKind.Name),
+    ]);
+
+    Observe(99);
+    Observe(100);
+    Observe(200);
+    Observe(400, destination: "SALA 8");
+    Observe(450);
+    Observe(600, identity: "AB007");
+    Observe(800, identity: "PESSOA FICTÍCIA B");
+    Observe(1_100);
+
+    SequenceEqual(new[]
+    {
+        VideoOccurrenceResult.Match,
+        VideoOccurrenceResult.Match,
+        VideoOccurrenceResult.Mismatch,
+        VideoOccurrenceResult.Mismatch,
+        VideoOccurrenceResult.Mismatch,
+        VideoOccurrenceResult.Missing,
+    }, comparison.Results, "Use half-open onset windows, compare all fields and treat a recall as a separate occurrence.");
+    Equal(3, comparison.UnexpectedCount, "Count detections outside a window or after its first detection as unexpected.");
+
+    void Observe(int start, string identity = "PESSOA FICTÍCIA", string destination = "SALA EXTRA") =>
+        comparison.Observe(new DetectedCall("ATENDIMENTO", IdentityKind.Name, identity, destination, Ms(start + 600))
+        {
+            VisualStartedAt = Ms(start),
+        });
+
+    static ExpectedVideoOccurrence Window(int start, int end, IdentityKind kind, string identity = "PESSOA FICTÍCIA") => new()
+    {
+        StartMilliseconds = start,
+        EndMilliseconds = end,
+        IdentityKind = kind,
+        Identity = identity,
+        Destination = "SALA EXTRA",
+    };
 }
 
 static CallDetector ArmedDetector()
@@ -4396,6 +6150,11 @@ static void Throws<TException>(Action action, string message)
     }
 
     throw new InvalidOperationException(message);
+}
+
+sealed class StatusWindowClickProbe : System.Windows.Forms.Control
+{
+    public void SendClick(System.Windows.Forms.Button button) => InvokeOnClick(button, EventArgs.Empty);
 }
 
 sealed class StubTextExtractor : IFrameTextExtractor

@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
     <OutputType>Exe</OutputType>
     <AssemblyName>VerboEmTela.Diagnostic</AssemblyName>
     <RootNamespace>VerboEmTela.Diagnostic</RootNamespace>
@@ -9,6 +10,13 @@
 
   <ItemGroup>
     <ProjectReference Include="../VerboEmTela.Core/VerboEmTela.Core.csproj" />
+    <ProjectReference Include="../VerboEmTela.Ocr.Tesseract/VerboEmTela.Ocr.Tesseract.csproj" />
+    <ProjectReference Include="../VerboEmTela.Speech.SherpaOnnx/VerboEmTela.Speech.SherpaOnnx.csproj" />
     <ProjectReference Include="../VerboEmTela.Windows/VerboEmTela.Windows.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="VerboEmTela.Core.Specs" />
+    <None Update="monitoring.example.json" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

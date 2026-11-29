@@ -4,31 +4,63 @@ using VerboEmTela.Core.Speech;
 
 namespace VerboEmTela.Windows.Audio;
 
+public enum AudioDeviceAvailability
+{
+    Unknown,
+    Available,
+    Unavailable,
+}
+
 public sealed class DefaultWindowsAudioOutput : IAudioOutput
 {
     private readonly Func<IWavePlayer> _createPlayer;
     private readonly float _volume;
+    private readonly Action<bool>? _onPlaybackActiveChanged;
+    private readonly Action<AudioDeviceAvailability>? _onDeviceAvailabilityChanged;
+    private volatile AudioDeviceAvailability _deviceAvailability;
     private int _playing;
 
-    public DefaultWindowsAudioOutput(float volume = 1f)
-        : this(() => new WaveOutEvent { DeviceNumber = -1 }, volume)
+    public DefaultWindowsAudioOutput(
+        float volume = 1f,
+        Action<bool>? onPlaybackActiveChanged = null,
+        Action<AudioDeviceAvailability>? onDeviceAvailabilityChanged = null)
+        : this(() => new WaveOutEvent { DeviceNumber = -1 }, volume, onPlaybackActiveChanged, onDeviceAvailabilityChanged)
     {
     }
 
-    internal DefaultWindowsAudioOutput(Func<IWavePlayer> createPlayer, float volume = 1f)
+    internal DefaultWindowsAudioOutput(
+        Func<IWavePlayer> createPlayer,
+        float volume = 1f,
+        Action<bool>? onPlaybackActiveChanged = null,
+        Action<AudioDeviceAvailability>? onDeviceAvailabilityChanged = null)
     {
-        if (!float.IsFinite(volume) || volume is < 0f or > 1f)
-        {
-            throw new ArgumentOutOfRangeException(nameof(volume), volume, "Volume must be between 0 and 1.");
-        }
+        ValidateVolume(volume);
 
         _createPlayer = createPlayer;
         _volume = volume;
+        _onPlaybackActiveChanged = onPlaybackActiveChanged;
+        _onDeviceAvailabilityChanged = onDeviceAvailabilityChanged;
     }
 
-    public async Task PlayAsync(SynthesizedSpeech speech, CancellationToken cancellationToken = default)
+    public AudioDeviceAvailability DeviceAvailability => _deviceAvailability;
+
+    public Task PlayAsync(SynthesizedSpeech speech, CancellationToken cancellationToken = default) =>
+        PlayAtVolumeAsync(speech, _volume, cancellationToken);
+
+    public Task PlayAsync(SynthesizedSpeech speech, CancellationToken cancellationToken, Action onStarted) =>
+        PlayAtVolumeAsync(speech, _volume, cancellationToken, onStarted);
+
+    public Task PlayAtVolumeAsync(SynthesizedSpeech speech, float volume, CancellationToken cancellationToken = default) =>
+        PlayAtVolumeAsync(speech, volume, cancellationToken, onStarted: null);
+
+    private async Task PlayAtVolumeAsync(
+        SynthesizedSpeech speech,
+        float volume,
+        CancellationToken cancellationToken,
+        Action? onStarted)
     {
         ArgumentNullException.ThrowIfNull(speech);
+        ValidateVolume(volume);
         if (speech.SampleRate <= 0 || speech.Samples.IsEmpty)
         {
             throw new ArgumentException("Playback requires samples and a positive sample rate.", nameof(speech));
@@ -61,12 +93,13 @@ public sealed class DefaultWindowsAudioOutput : IAudioOutput
             {
                 try
                 {
-                    player.Init(new MonoSamples(speech, _volume).ToWaveProvider16());
+                    player.Init(new MonoSamples(speech, volume).ToWaveProvider16());
                 }
                 catch (MmException error) when (
                     error.Function == "waveOutOpen" &&
                     error.Result is MmResult.BadDeviceId or MmResult.AlreadyAllocated or MmResult.NoDriver)
                 {
+                    UpdateDeviceAvailability(AudioDeviceAvailability.Unavailable);
                     throw new AudioOutputUnavailableException(error);
                 }
 
@@ -74,6 +107,9 @@ public sealed class DefaultWindowsAudioOutput : IAudioOutput
                 player.Play();
                 try
                 {
+                    onStarted?.Invoke();
+                    UpdateDeviceAvailability(AudioDeviceAvailability.Available);
+                    _onPlaybackActiveChanged?.Invoke(true);
                     await stopped.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -89,6 +125,10 @@ public sealed class DefaultWindowsAudioOutput : IAudioOutput
 
                     throw;
                 }
+                finally
+                {
+                    _onPlaybackActiveChanged?.Invoke(false);
+                }
             }
             finally
             {
@@ -99,6 +139,25 @@ public sealed class DefaultWindowsAudioOutput : IAudioOutput
         {
             Volatile.Write(ref _playing, 0);
         }
+    }
+
+    private static void ValidateVolume(float volume)
+    {
+        if (!float.IsFinite(volume) || volume is < 0f or > 1f)
+        {
+            throw new ArgumentOutOfRangeException(nameof(volume), volume, "Volume must be between 0 and 1.");
+        }
+    }
+
+    private void UpdateDeviceAvailability(AudioDeviceAvailability availability)
+    {
+        if (_deviceAvailability == availability)
+        {
+            return;
+        }
+
+        _deviceAvailability = availability;
+        _onDeviceAvailabilityChanged?.Invoke(availability);
     }
 
     private sealed class MonoSamples(SynthesizedSpeech speech, float volume) : ISampleProvider

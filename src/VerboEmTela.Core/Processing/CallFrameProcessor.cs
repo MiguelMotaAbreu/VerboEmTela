@@ -44,18 +44,18 @@ public sealed class CallFrameProcessor
             return HandleInvalidLayout(layout, observedAt);
         }
 
-        ConfirmExpiredInvalidLayout(observedAt);
+        var panelLost = ConfirmExpiredInvalidLayout(observedAt);
         ClearInvalidLayoutTransition();
 
         if (layout.Mode is PanelMode.Dashboard)
         {
             _callDetector.Process(PanelObservation.Dashboard(observedAt));
-            return Result(layout, FrameProcessingStatus.DashboardObserved);
+            return Result(layout, FrameProcessingStatus.DashboardObserved, panelLost, capturedFrame.Timestamp);
         }
 
         if (!_callDetector.IsArmed)
         {
-            return Result(layout, FrameProcessingStatus.IgnoredUntilDashboard);
+            return Result(layout, FrameProcessingStatus.IgnoredUntilDashboard, panelLost);
         }
 
         var extraction = _textExtractor.ExtractCall(capturedFrame);
@@ -107,31 +107,29 @@ public sealed class CallFrameProcessor
         _callDetector.DiscardPendingCandidate();
         _invalidLayoutSince ??= observedAt;
 
-        if (!_invalidLayoutConfirmed &&
-            observedAt - _invalidLayoutSince.Value >=
-                _options.InvalidLayoutGracePeriod)
-        {
-            _callDetector.Process(PanelObservation.Invalid(observedAt));
-            _invalidLayoutConfirmed = true;
-        }
-
+        var panelLost = ConfirmExpiredInvalidLayout(observedAt);
         return Result(
             layout,
             _invalidLayoutConfirmed
                 ? FrameProcessingStatus.InvalidLayout
-                : FrameProcessingStatus.LayoutTransitionObserved);
+                : FrameProcessingStatus.LayoutTransitionObserved,
+            panelLost);
     }
 
-    private void ConfirmExpiredInvalidLayout(TimeSpan observedAt)
+    private bool ConfirmExpiredInvalidLayout(TimeSpan observedAt)
     {
         if (!_invalidLayoutConfirmed &&
             _invalidLayoutSince is not null &&
             observedAt - _invalidLayoutSince.Value >=
                 _options.InvalidLayoutGracePeriod)
         {
+            var wasArmed = _callDetector.IsArmed;
             _callDetector.Process(PanelObservation.Invalid(observedAt));
             _invalidLayoutConfirmed = true;
+            return wasArmed;
         }
+
+        return false;
     }
 
     private void ClearInvalidLayoutTransition()
@@ -142,13 +140,19 @@ public sealed class CallFrameProcessor
 
     private static FrameProcessingResult Result(
         LayoutRecognition layout,
-        FrameProcessingStatus status)
+        FrameProcessingStatus status,
+        bool panelLost = false,
+        MonotonicTimestamp? dashboardTimestamp = null)
     {
         return new FrameProcessingResult(
             layout.Mode,
             status,
             layout.RejectionReason,
-            null);
+            null)
+        {
+            PanelLost = panelLost,
+            DashboardTimestamp = dashboardTimestamp,
+        };
     }
 
     private static string? Clean(string? value)

@@ -18,7 +18,10 @@ public static class CallUtteranceFormatter
         "cinco", "seis", "sete", "oito", "nove",
     ];
 
-    public static string Format(DetectedCall call, DestinationPronunciationMap? pronunciations = null)
+    public static string Format(
+        DetectedCall call,
+        DestinationPronunciationMap? pronunciations = null,
+        AnnouncementTemplate? template = null)
     {
         ArgumentNullException.ThrowIfNull(call);
         ArgumentException.ThrowIfNullOrWhiteSpace(call.Identity);
@@ -31,6 +34,11 @@ public static class CallUtteranceFormatter
             _ => throw new ArgumentOutOfRangeException(nameof(call), "Unsupported identity kind."),
         };
         var destination = pronunciations?.Find(call.Destination) ?? call.Destination.Trim();
+        if (template is not null)
+        {
+            return template.Format(identity, destination);
+        }
+
         var sentenceEnd = destination.EndsWith('.') ? string.Empty : ".";
 
         return $"{identity}, dirija-se para {destination}{sentenceEnd}";

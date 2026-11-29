@@ -8,9 +8,11 @@ public sealed class MonitoringConfigurationLoader
 {
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
+        AllowDuplicateProperties = false,
         PropertyNameCaseInsensitive = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        RespectNullableAnnotations = true,
     };
 
     public MonitoringConfiguration LoadFile(string path)
@@ -62,7 +64,7 @@ public sealed class MonitoringConfigurationLoader
         catch (JsonException exception)
         {
             throw new ConfigurationException(
-                "O arquivo de configuração contém JSON inválido ou campos desconhecidos.",
+                "O arquivo de configuração contém JSON inválido ou incompatível com o formato esperado.",
                 exception);
         }
 

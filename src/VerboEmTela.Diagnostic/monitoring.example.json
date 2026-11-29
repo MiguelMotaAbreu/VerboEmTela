@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "profile": "production",
+  "requiredWidth": 1920,
+  "requiredHeight": 1080,
+  "framesPerSecond": 5,
+  "ocrRegions": null
+}

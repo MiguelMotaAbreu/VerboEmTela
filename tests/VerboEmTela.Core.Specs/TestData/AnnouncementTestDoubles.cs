@@ -1,6 +1,13 @@
+using VerboEmTela.Core.Frames;
 using VerboEmTela.Core.Speech;
 
 namespace VerboEmTela.Core.Specs.TestData;
+
+internal sealed class ScriptedFrameSource(Func<CancellationToken, IAsyncEnumerable<CapturedFrame>> read) : IFrameSource
+{
+    public IAsyncEnumerable<CapturedFrame> ReadFramesAsync(CancellationToken cancellationToken = default) =>
+        read(cancellationToken);
+}
 
 internal sealed class ManualTimestampProvider(bool suspendTimers = false) : TimeProvider
 {
@@ -35,9 +42,12 @@ internal sealed class StubSpeechEngine(Func<SynthesizedSpeech> synthesize) : ISp
 {
     public string? LastText { get; private set; }
 
+    public float LastSpeed { get; private set; }
+
     public SynthesizedSpeech Synthesize(string text, float speed = 1f)
     {
         LastText = text;
+        LastSpeed = speed;
         return synthesize();
     }
 }

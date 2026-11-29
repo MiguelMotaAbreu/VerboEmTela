@@ -2,11 +2,14 @@
   <PropertyGroup>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>VerboEmTela.Windows</AssemblyName>
     <RootNamespace>VerboEmTela.Windows</RootNamespace>
   </PropertyGroup>
 
   <ItemGroup>
+    <Using Remove="System.Drawing" />
+    <Using Remove="System.Windows.Forms" />
     <ProjectReference Include="../VerboEmTela.Core/VerboEmTela.Core.csproj" />
     <PackageReference Include="NAudio.WinMM" Version="2.4.0" />
   </ItemGroup>

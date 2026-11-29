@@ -3,8 +3,9 @@ using VerboEmTela.Core.Speech;
 
 namespace VerboEmTela.Speech.SherpaOnnx;
 
-public sealed class FaberSpeechEngine : ISpeechEngine, IDisposable
+public sealed class PiperSpeechEngine : ISpeechEngine, IDisposable
 {
+    public const string DefaultVoiceId = "pt_BR-faber-medium";
     private const float DefaultSpeed = 1f;
     private const float MinimumSpeed = 0.5f;
     private const float MaximumSpeed = 2f;
@@ -14,14 +15,18 @@ public sealed class FaberSpeechEngine : ISpeechEngine, IDisposable
     private bool _hasSynthesized;
     private bool _disposed;
 
-    public FaberSpeechEngine(string modelDirectory)
+    public PiperSpeechEngine(string modelDirectory) : this(modelDirectory, DefaultVoiceId)
+    {
+    }
+
+    internal PiperSpeechEngine(string modelDirectory, string voiceId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelDirectory);
 
         var directory = Path.GetFullPath(modelDirectory);
         var dataDirectory = Path.Combine(directory, "espeak-ng-data");
         var config = new OfflineTtsConfig();
-        config.Model.Vits.Model = RequireFile(directory, "pt_BR-faber-medium.onnx");
+        config.Model.Vits.Model = RequireFile(directory, $"{voiceId}.onnx");
         config.Model.Vits.Tokens = RequireFile(directory, "tokens.txt");
         _ = RequireFile(dataDirectory, "phontab");
         config.Model.Vits.DataDir = dataDirectory;
@@ -73,7 +78,7 @@ public sealed class FaberSpeechEngine : ISpeechEngine, IDisposable
         {
             if (audio.Handle == IntPtr.Zero || audio.NumSamples <= 0 || audio.SampleRate <= 0)
             {
-                throw new InvalidOperationException("The local Faber voice did not produce audio.");
+                throw new InvalidOperationException("A voz local não produziu áudio.");
             }
 
             var speech = new SynthesizedSpeech(audio.Samples, audio.SampleRate);
