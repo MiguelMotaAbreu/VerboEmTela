@@ -7,13 +7,13 @@ public sealed record OcrRegionsConfiguration
 {
     public required OcrRegionConfiguration Sector { get; init; }
     public required OcrRegionConfiguration Name { get; init; }
-    public required OcrRegionConfiguration Password { get; init; }
+    public required OcrRegionConfiguration? Password { get; init; }
     public required OcrRegionConfiguration Destination { get; init; }
 
     internal CallRegionLayout CreateLayout(int frameWidth, int frameHeight) => new(
         Sector.CreateRegion("sector", frameWidth, frameHeight),
         Name.CreateRegion("name", frameWidth, frameHeight),
-        Password.CreateRegion("password", frameWidth, frameHeight),
+        Password?.CreateRegion("password", frameWidth, frameHeight),
         Destination.CreateRegion("destination", frameWidth, frameHeight));
 }
 

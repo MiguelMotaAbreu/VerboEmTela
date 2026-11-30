@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
@@ -27,6 +26,7 @@ using VerboEmTela.Windows.Application;
 using VerboEmTela.Windows.Audio;
 using VerboEmTela.Windows.Capture;
 using VerboEmTela.Windows.Configuration;
+using static VerboEmTela.Core.Specs.SpecAssert;
 
 if (args is ["--compare-windows-ocr"])
 {
@@ -191,6 +191,7 @@ var specifications = new (string Name, Action Run)[]
     ("resets packaged OCR stability across a mixed transition", ResetsPackagedOcrStabilityAcrossMixedTransition),
     ("rejects packaged OCR text ending in ellipsis", RejectsPackagedOcrTextEndingInEllipsis),
     ("rejects OCR text touching the crop boundary", RejectsOcrTextTouchingCropBoundary),
+    ("reads a multiline name beside a continuous panel border", ReadsMultilineNameBesidePanelBorder),
     ("validates the pinned OCR component inventory", ValidatesOcrComponentInventory),
     ("streams screen frames from an explicit region", () => StreamsScreenFrames().GetAwaiter().GetResult()),
     ("pauses capture until explicitly resumed", () => PausesFrameCapture().GetAwaiter().GetResult()),
@@ -282,6 +283,8 @@ static void DoesNotDuplicateWhileCallRemainsVisible()
     var events = ObserveStableCall(detector, 1_000, "CADASTRO", "PESSOA TESTE", "RECEPÇÃO 1");
 
     events.AddRange(ObserveStableCall(detector, 2_000, "CADASTRO", "PESSOA TESTE", "RECEPÇÃO 1"));
+    events.AddRange(ObserveStableCall(detector, 3_000, "CADASTRO", "PESSOA. TESTE", "RECEPÇÃO 1"));
+    events.AddRange(ObserveStableCall(detector, 4_000, "CADASTRO", "PESSOA TESTE", "RECEPÇÃO 1"));
 
     Equal(1, events.Count, "A persistent call must not be emitted twice.");
 }
@@ -1154,7 +1157,7 @@ static void ExtractsAssociatedCallRegions()
         "The name region came from the wrong area.");
     SequenceEqual(
         FilledPixels(4, 2, 10, 10, 200),
-        regions.Password.PixelData.ToArray(),
+        regions.Password!.PixelData.ToArray(),
         "The password region came from the wrong area.");
     SequenceEqual(
         FilledPixels(4, 2, 200, 200, 10),
@@ -1246,7 +1249,7 @@ static void PreparesAssociatedLuminanceRegions()
         "The name luminance came from the wrong region.");
     SequenceEqual(
         new byte[] { 29, 29, 29, 29 },
-        prepared.Password.PixelData.ToArray(),
+        prepared.Password!.PixelData.ToArray(),
         "The password luminance came from the wrong region.");
     SequenceEqual(
         new byte[] { 255, 255, 255, 255 },
@@ -1457,7 +1460,7 @@ static int CompareWindowsOcr()
         CompareRead(
             $"SYN-092-{sample}",
             OcrFieldKind.Password,
-            Rgb24LuminanceConverter.Convert(frame.Crop(layout.Password)),
+            Rgb24LuminanceConverter.Convert(frame.Crop(layout.Password!.Value)),
             unstablePassword.Password);
     }
 
@@ -2965,14 +2968,30 @@ static void FormatsNamedCallUtterance()
     var call = new DetectedCall(
         "CADASTRO",
         IdentityKind.Name,
-        "  PESSOA FICTÍCIA TESTE  ",
+        "  Ágata Fictícia de Assunção  ",
         "  SALA DE OBSERVAÇÃO.  ",
         TimeSpan.Zero);
 
     Equal(
-        "PESSOA FICTÍCIA TESTE, dirija-se para SALA DE OBSERVAÇÃO.",
+        "Ágata Assunção, dirija-se para SALA DE OBSERVAÇÃO.",
         CallUtteranceFormatter.Format(call),
-        "Named calls must preserve the destination and the name's accents.");
+        "Named calls must speak the first and last parts with their accents.");
+
+    var template = new AnnouncementTemplate("Atenção, {identificação}. Seu destino é {destino}.");
+    var names = new[]
+    {
+        (Displayed: "Ágata\r\n Costa    Assunção", Spoken: "Ágata Assunção"),
+        (Displayed: "Ágata de Assunção", Spoken: "Ágata de Assunção"),
+        (Displayed: "Ágata Assunção", Spoken: "Ágata Assunção"),
+        (Displayed: "Ágata", Spoken: "Ágata"),
+    };
+    foreach (var (displayed, spoken) in names)
+    {
+        Equal(
+            $"Atenção, {spoken}. Seu destino é SALA DE OBSERVAÇÃO.",
+            CallUtteranceFormatter.Format(call with { Identity = displayed }, template: template),
+            "The name rules must also apply in a custom template.");
+    }
 }
 
 static void FormatsPasswordCallUtterance()
@@ -3475,8 +3494,6 @@ static void ProcessesTemporallyJitteredCallCategoryCycleWithPackagedOcr()
         Path.Combine(AppContext.BaseDirectory, "tessdata"),
         Path.Combine(AppContext.BaseDirectory, "tessdata_best"));
     var detectedCount = 0;
-    var safelyRejectedDetectableIds = new List<string>();
-
     foreach (var testCase in cases)
     {
         var fixtures = TemporallyJitteredOcrFixtures(testCase).ToArray();
@@ -3506,12 +3523,6 @@ static void ProcessesTemporallyJitteredCallCategoryCycleWithPackagedOcr()
             continue;
         }
 
-        if (detectedCalls.Length == 0)
-        {
-            safelyRejectedDetectableIds.Add(testCase.Id);
-            continue;
-        }
-
         Equal(
             1,
             detectedCalls.Length,
@@ -3534,13 +3545,9 @@ static void ProcessesTemporallyJitteredCallCategoryCycleWithPackagedOcr()
     }
 
     Equal(
-        "SYN-092",
-        string.Join(',', safelyRejectedDetectableIds),
-        "The temporally jittered cycle safely rejected a detectable case.");
-    Equal(
-        7,
+        8,
         detectedCount,
-        "The temporally jittered cycle must safely reject only the unstable password-only call.");
+        "The temporally jittered cycle must include the confirmed password-only call.");
 }
 
 static IEnumerable<(CallRegionLayout Layout, Rgb24Frame Frame)> TemporallyJitteredOcrFixtures(
@@ -3693,6 +3700,27 @@ static void RejectsOcrTextTouchingCropBoundary()
         normalized.RejectionReason,
         "Clipped OCR rejection reason mismatch.");
     True(normalized.Text is null, "Rejected clipped OCR text must not escape validation.");
+}
+
+static void ReadsMultilineNameBesidePanelBorder()
+{
+    using var reader = new TesseractOcrRegionReader(
+        Path.Combine(AppContext.BaseDirectory, "tessdata"),
+        Path.Combine(AppContext.BaseDirectory, "tessdata_best"));
+    const string name = "PESSOA FICTÍCIA DE SOUZA PARA TESTE";
+    var rendered = RenderSyntheticText(new SyntheticOcrCase(
+        "OCR-LINES-001", OcrFieldKind.Name,
+        "PESSOA\nFICTÍCIA\nDE SOUZA\nPARA TESTE", name,
+        1150, 850, 88, Left: 12, Top: 120));
+    var pixels = rendered.PixelData.ToArray();
+    for (var row = 0; row < rendered.Height; row++)
+    {
+        pixels.AsSpan(row * rendered.Width, 3).Fill(55);
+    }
+
+    var frame = new Luminance8Frame(rendered.Width, rendered.Height, pixels);
+    Equal(name, OcrTextNormalizer.Normalize(OcrFieldKind.Name, reader.Read(OcrFieldKind.Name, frame)).Text!,
+        "All four complete name lines must survive recognition beside the panel border.");
 }
 
 static void RejectsPackagedOcrTextEndingInEllipsis()
@@ -4061,7 +4089,7 @@ static (CallRegionLayout Layout, Rgb24Frame Frame) AssociatedSyntheticCallFixtur
     BlitLuminanceRegion(
         pixels,
         frameWidth,
-        layout.Password,
+        layout.Password!.Value,
         RenderSyntheticText(cases["OCR-005"]));
     BlitLuminanceRegion(
         pixels,
@@ -4147,7 +4175,7 @@ static (CallRegionLayout Layout, Rgb24Frame Frame) SyntheticCallOcrFixture(
     BlitSyntheticOcrField(
         pixels,
         frameWidth,
-        layout.Password,
+        layout.Password!.Value,
         testCase.Id,
         OcrFieldKind.Password,
         testCase.Password,
@@ -4898,6 +4926,11 @@ static void LoadsValidMonitoringConfiguration()
 
     Equal(8d, configuration.FramesPerSecond, "The configured frame rate was not loaded.");
     Equal(1500, configuration.AnnouncementDelayMilliseconds!.Value, "The delay must be loaded in milliseconds.");
+
+    var tallerConfiguration = new MonitoringConfigurationLoader().Parse(
+        MonitoringJsonWithOcr("""{ "left": 1140, "top": 1070, "width": 780, "height": 130 }""", height: 1200));
+    Equal(1200, tallerConfiguration.RequiredHeight, "The 1200-pixel capture height was not loaded.");
+    NotNull(tallerConfiguration.CreateOcrLayout(), "OCR regions must be validated against the configured height.");
 }
 
 static void SavesOnlyOperationalAudioSettings()
@@ -5098,8 +5131,27 @@ static void LoadsConfiguredOcrRegions()
     NotNull(layout, "A full set of configured regions must produce a call layout.");
     Equal(new FrameRegion(0, 0, 680, 110), layout.Sector, "Zero offsets must be accepted for the sector.");
     Equal(new FrameRegion(40, 340, 1300, 130), layout.Name, "The identity region must match the configuration.");
-    Equal(new FrameRegion(1430, 340, 400, 130), layout.Password, "The password region must match the configuration.");
+    Equal(new FrameRegion(1430, 340, 400, 130), layout.Password!.Value, "The password region must match the configuration.");
     Equal(new FrameRegion(1140, 950, 780, 130), layout.Destination, "A region may extend to the right and bottom frame edges.");
+
+    var nameOnlyConfiguration = new MonitoringConfigurationLoader().Parse(
+        MonitoringJsonWithOcr("""{ "left": 1140, "top": 950, "width": 780, "height": 130 }""", password: "null"));
+    var nameOnlyLayout = nameOnlyConfiguration.CreateOcrLayout();
+    NotNull(nameOnlyLayout, "A name-only panel still configures OCR.");
+    var reader = new RecordingOcrRegionReader(new Dictionary<OcrFieldKind, OcrRegionRead>
+    {
+        [OcrFieldKind.Sector] = new OcrRegionRead("CLASSIFICAÇÃO"),
+        [OcrFieldKind.Name] = new OcrRegionRead("PESSOA FICTÍCIA"),
+        [OcrFieldKind.Destination] = new OcrRegionRead("SALA 1"),
+    });
+    var extracted = new CallRegionTextExtractor(nameOnlyLayout, reader)
+        .ExtractCall(new CapturedFrame(SolidFrame(1920, 1080, 245, 245, 245), TimeSpan.Zero));
+    True(extracted.Password is null, "A null password crop must leave the password unset.");
+    Equal("PESSOA FICTÍCIA", extracted.Name!, "Name-only OCR must still read the name.");
+    SequenceEqual(
+        new[] { OcrFieldKind.Sector, OcrFieldKind.Name, OcrFieldKind.Destination },
+        reader.Invocations.Select(invocation => invocation.Field).ToArray(),
+        "The disabled password crop must never be submitted to OCR.");
 }
 
 static void RejectsInvalidOcrRegions()
@@ -5129,13 +5181,17 @@ static void RejectsInvalidOcrRegions()
     }
 }
 
-static string MonitoringJsonWithOcr(string destination) =>
+static string MonitoringJsonWithOcr(
+    string destination,
+    int height = 1080,
+    string password = """{ "left": 1430, "top": 340, "width": 400, "height": 130 }""") =>
     $$"""
     {
+      "requiredHeight": {{height}},
       "ocrRegions": {
         "sector": { "left": 0, "top": 0, "width": 680, "height": 110 },
         "name": { "left": 40, "top": 340, "width": 1300, "height": 130 },
-        "password": { "left": 1430, "top": 340, "width": 400, "height": 130 },
+        "password": {{password}},
         "destination": {{destination}}
       }
     }
@@ -5184,7 +5240,7 @@ static async Task DetectsScreenCallUsingConfiguredOcrAsync(bool withPlayback = f
         SequenceEqual(new[] { true }, armedStates, "Only the dashboard may arm the session when it starts on a call.");
         Equal(AnnouncementPlaybackResult.Played, await completedPlayback.Task, "The callback must report completed audio.");
         Equal(1, output.PlayCount, "Only the new stable call may reach playback.");
-        Equal($"{expected.Name}, dirija-se para {expected.Destination}.", speech.LastText!, "Screen OCR must provide the correct announcement.");
+        Equal($"PESSOA 001, dirija-se para {expected.Destination}.", speech.LastText!, "Screen OCR must provide the correct announcement.");
         return;
 
         async IAsyncEnumerable<CapturedFrame> ReadUntilPlaybackCompletes([EnumeratorCancellation] CancellationToken token)
@@ -6090,216 +6146,5 @@ static void FillRectangle(
             pixels[index + 1] = green;
             pixels[index + 2] = blue;
         }
-    }
-}
-
-static void Equal<T>(T expected, T actual, string message)
-    where T : notnull
-{
-    if (!EqualityComparer<T>.Default.Equals(expected, actual))
-    {
-        throw new InvalidOperationException($"{message} Expected: {expected}. Actual: {actual}.");
-    }
-}
-
-static void SequenceEqual<T>(
-    IReadOnlyList<T> expected,
-    IReadOnlyList<T> actual,
-    string message)
-{
-    if (!expected.SequenceEqual(actual))
-    {
-        throw new InvalidOperationException(message);
-    }
-}
-
-static void False(bool value, string message)
-{
-    if (value)
-    {
-        throw new InvalidOperationException(message);
-    }
-}
-
-static void True(bool value, string message)
-{
-    if (!value)
-    {
-        throw new InvalidOperationException(message);
-    }
-}
-
-static void NotNull([NotNull] object? value, string message)
-{
-    if (value is null)
-    {
-        throw new InvalidOperationException(message);
-    }
-}
-
-static void Throws<TException>(Action action, string message)
-    where TException : Exception
-{
-    try
-    {
-        action();
-    }
-    catch (TException)
-    {
-        return;
-    }
-
-    throw new InvalidOperationException(message);
-}
-
-sealed class StatusWindowClickProbe : System.Windows.Forms.Control
-{
-    public void SendClick(System.Windows.Forms.Button button) => InvokeOnClick(button, EventArgs.Empty);
-}
-
-sealed class StubTextExtractor : IFrameTextExtractor
-{
-    public StubTextExtractor(ExtractedCallText result)
-    {
-        Result = result;
-    }
-
-    public ExtractedCallText Result { get; set; }
-
-    public int InvocationCount { get; private set; }
-
-    public TimeSpan? LastObservedAt { get; private set; }
-
-    public ExtractedCallText ExtractCall(CapturedFrame frame)
-    {
-        ArgumentNullException.ThrowIfNull(frame);
-        InvocationCount++;
-        LastObservedAt = frame.ObservedAt;
-        return Result;
-    }
-}
-
-sealed class FixedPanelLayoutRecognizer : IPanelLayoutRecognizer
-{
-    public FixedPanelLayoutRecognizer(PanelMode mode)
-    {
-        Mode = mode;
-    }
-
-    public PanelMode Mode { get; set; }
-
-    public LayoutRecognition Recognize(Rgb24Frame frame)
-    {
-        ArgumentNullException.ThrowIfNull(frame);
-
-        return new LayoutRecognition(
-            Mode,
-            Array.Empty<HorizontalBand>(),
-            Mode is PanelMode.Invalid
-                ? LayoutRejectionReason.UnexpectedGreenBandCount
-                : LayoutRejectionReason.None);
-    }
-}
-
-sealed record RecordedOcrInvocation(
-    OcrFieldKind Field,
-    int Width,
-    int Height,
-    byte FirstPixel);
-
-sealed class RecordingOcrRegionReader : IOcrRegionReader
-{
-    private readonly IReadOnlyDictionary<OcrFieldKind, OcrRegionRead> _results;
-
-    public RecordingOcrRegionReader(
-        IReadOnlyDictionary<OcrFieldKind, OcrRegionRead> results)
-    {
-        _results = results;
-    }
-
-    public List<RecordedOcrInvocation> Invocations { get; } = new();
-
-    public OcrRegionRead Read(
-        OcrFieldKind field,
-        Luminance8Frame frame)
-    {
-        Invocations.Add(new RecordedOcrInvocation(
-            field,
-            frame.Width,
-            frame.Height,
-            frame.PixelData.Span[0]));
-
-        return _results[field];
-    }
-}
-
-sealed class StubScreenPixelCapture(Func<int, Rgb24Frame>? produceFrame = null) : IScreenPixelCapture
-{
-    public int InvocationCount { get; private set; }
-
-    public ScreenRegion LastRegion { get; private set; }
-
-    public Rgb24Frame Capture(ScreenRegion region)
-    {
-        InvocationCount++;
-        LastRegion = region;
-        if (produceFrame is not null)
-        {
-            return produceFrame(InvocationCount);
-        }
-
-        var pixels = new byte[checked(region.Width * region.Height * 3)];
-        Array.Fill(pixels, (byte)245);
-        return new Rgb24Frame(region.Width, region.Height, pixels);
-    }
-}
-
-sealed class StubDisplayMonitorProvider : IDisplayMonitorProvider
-{
-    private readonly IReadOnlyList<DisplayMonitor> _monitors;
-
-    public StubDisplayMonitorProvider(params DisplayMonitor[] monitors)
-    {
-        _monitors = monitors;
-    }
-
-    public IReadOnlyList<DisplayMonitor> GetMonitors() => _monitors;
-}
-
-sealed class MappedScreenPixelCapture : IScreenPixelCapture
-{
-    private readonly IReadOnlyDictionary<ScreenRegion, Rgb24Frame> _frames;
-
-    public MappedScreenPixelCapture(
-        IReadOnlyDictionary<ScreenRegion, Rgb24Frame> frames)
-    {
-        _frames = frames;
-    }
-
-    public int InvocationCount => CapturedRegions.Count;
-
-    public List<ScreenRegion> CapturedRegions { get; } = new();
-
-    public Rgb24Frame Capture(ScreenRegion region)
-    {
-        CapturedRegions.Add(region);
-
-        if (!_frames.TryGetValue(region, out var frame))
-        {
-            throw new InvalidOperationException(
-                $"No synthetic frame was configured for {region}.");
-        }
-
-        return frame;
-    }
-}
-
-sealed class CountingContentCleaner : ITransientContentCleaner
-{
-    public int InvocationCount { get; private set; }
-
-    public void Clear()
-    {
-        InvocationCount++;
     }
 }

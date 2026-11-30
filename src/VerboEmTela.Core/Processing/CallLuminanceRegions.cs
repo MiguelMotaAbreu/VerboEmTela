@@ -8,7 +8,7 @@ public sealed record CallLuminanceRegions
         TimeSpan observedAt,
         Luminance8Frame sector,
         Luminance8Frame name,
-        Luminance8Frame password,
+        Luminance8Frame? password,
         Luminance8Frame destination)
     {
         if (observedAt < TimeSpan.Zero)
@@ -19,7 +19,7 @@ public sealed record CallLuminanceRegions
         ObservedAt = observedAt;
         Sector = sector ?? throw new ArgumentNullException(nameof(sector));
         Name = name ?? throw new ArgumentNullException(nameof(name));
-        Password = password ?? throw new ArgumentNullException(nameof(password));
+        Password = password;
         Destination = destination ?? throw new ArgumentNullException(nameof(destination));
     }
 
@@ -29,7 +29,7 @@ public sealed record CallLuminanceRegions
 
     public Luminance8Frame Name { get; }
 
-    public Luminance8Frame Password { get; }
+    public Luminance8Frame? Password { get; }
 
     public Luminance8Frame Destination { get; }
 }

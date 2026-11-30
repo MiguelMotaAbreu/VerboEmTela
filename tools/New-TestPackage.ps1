@@ -33,7 +33,8 @@ $archive = (Resolve-Path -LiteralPath $VoiceArchive).ProviderPath
 Assert-Sha256 $archive $voiceArchiveSha256
 $project = Join-Path $repository 'src/VerboEmTela.Diagnostic/VerboEmTela.Diagnostic.csproj'
 $ocrManifest = Join-Path $repository 'src/VerboEmTela.Ocr.Tesseract/ocr-components.v1.json'
-$ocrModels = (Get-Content -LiteralPath $ocrManifest -Raw | ConvertFrom-Json).languageModels
+$ocrComponents = Get-Content -LiteralPath $ocrManifest -Raw | ConvertFrom-Json
+$ocrModels = $ocrComponents.languageModels
 
 [void][IO.Directory]::CreateDirectory($artifacts)
 if ((Get-Item -LiteralPath $artifacts -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -50,6 +51,15 @@ if ($LASTEXITCODE -ne 0) {
 
 Assert-Sha256 (Join-Path $staging 'tessdata/por.traineddata') ($ocrModels | Where-Object profile -eq 'password').sha256
 Assert-Sha256 (Join-Path $staging 'tessdata_best/por.traineddata') ($ocrModels | Where-Object profile -eq 'linguistic').sha256
+foreach ($library in $ocrComponents.nativeLibraries) {
+    $licensePath = Join-Path $staging $library.licenseFile
+    if (!(Test-Path -LiteralPath $licensePath -PathType Leaf)) {
+        throw "Licenca ausente para $($library.name) $($library.version)."
+    }
+    foreach ($binary in $library.files) {
+        Assert-Sha256 (Join-Path $staging $binary.path) $binary.sha256
+    }
+}
 
 tar.exe -xf $archive -C $staging
 if ($LASTEXITCODE -ne 0) {

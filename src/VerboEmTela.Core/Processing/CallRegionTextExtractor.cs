@@ -28,7 +28,9 @@ public sealed class CallRegionTextExtractor : IFrameTextExtractor
 
         var sector = ReadText(OcrFieldKind.Sector, regions.Sector);
         var name = ReadText(OcrFieldKind.Name, regions.Name);
-        var password = ReadText(OcrFieldKind.Password, regions.Password);
+        var password = regions.Password is { } passwordRegion
+            ? ReadText(OcrFieldKind.Password, passwordRegion)
+            : null;
         var destination = ReadText(
             OcrFieldKind.Destination,
             regions.Destination);

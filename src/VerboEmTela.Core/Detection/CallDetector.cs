@@ -108,7 +108,7 @@ public sealed class CallDetector
 
         if (_candidate.ObservationCount < _options.MinimumStableObservations ||
             _candidate.LastSeenAt - _candidate.FirstSeenAt < _options.MinimumStableDuration ||
-            _lastEmittedKey == key)
+            (_lastEmittedKey is { } previous && previous.MatchesDisplayedCall(key)))
         {
             return null;
         }
@@ -154,6 +154,23 @@ public sealed class CallDetector
         string Identity,
         string Destination)
     {
+        public bool MatchesDisplayedCall(ObservationKey other)
+        {
+            if (this == other)
+            {
+                return true;
+            }
+
+            return IdentityKind == IdentityKind.Name &&
+                   other.IdentityKind == IdentityKind.Name &&
+                   Sector == other.Sector &&
+                   Destination == other.Destination &&
+                   WithoutTrailingTokenPeriods(Identity) == WithoutTrailingTokenPeriods(other.Identity);
+        }
+
+        private static string WithoutTrailingTokenPeriods(string name) =>
+            string.Join(' ', name.Split(' ').Select(token => token.TrimEnd('.')));
+
         public static ObservationKey From(PanelObservation observation)
         {
             return new ObservationKey(

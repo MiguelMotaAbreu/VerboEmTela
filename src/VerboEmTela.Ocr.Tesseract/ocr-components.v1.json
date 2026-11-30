@@ -8,6 +8,30 @@
     "license": "Apache-2.0",
     "embeddedEngineVersion": "5.2.0"
   },
+  "nativeLibraries": [
+    {
+      "name": "Tesseract",
+      "version": "5.2.0",
+      "source": "https://github.com/tesseract-ocr/tesseract/tree/5ad5325a0aa8effc47ca033625b6a51682f82767",
+      "license": "Apache-2.0",
+      "licenseFile": "native-licenses/Tesseract-5.2.0.txt",
+      "files": [
+        { "path": "x64/tesseract50.dll", "sha256": "DE4D04EC75095374D98F5DD7A60D14D7E2E0F76589DB693ECCF7AE658BE8CB2B" },
+        { "path": "x86/tesseract50.dll", "sha256": "7F4873CDB78B9CD18C069EAE434D38DD14E987531866463357CF51C016241820" }
+      ]
+    },
+    {
+      "name": "Leptonica",
+      "version": "1.82.0",
+      "source": "https://github.com/DanBloomberg/leptonica/tree/f4138265b390f1921b9891d6669674d3157887d8",
+      "license": "BSD-2-Clause",
+      "licenseFile": "native-licenses/Leptonica-1.82.0.txt",
+      "files": [
+        { "path": "x64/leptonica-1.82.0.dll", "sha256": "DFCB3E6ED0B16BC55BFDBCF53543CFE42A354B87C3E35BD3A95EEBF005D73E76" },
+        { "path": "x86/leptonica-1.82.0.dll", "sha256": "1700330110ADA8E4F07FB063915E60E2B585AD87D9B1948093945E4645B66D08" }
+      ]
+    }
+  ],
   "languageModels": [
     {
       "profile": "password",

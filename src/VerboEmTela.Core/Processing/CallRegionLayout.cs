@@ -7,12 +7,15 @@ public sealed record CallRegionLayout
     public CallRegionLayout(
         FrameRegion sector,
         FrameRegion name,
-        FrameRegion password,
+        FrameRegion? password,
         FrameRegion destination)
     {
         EnsureConfigured(sector, nameof(sector));
         EnsureConfigured(name, nameof(name));
-        EnsureConfigured(password, nameof(password));
+        if (password is { } passwordRegion)
+        {
+            EnsureConfigured(passwordRegion, nameof(password));
+        }
         EnsureConfigured(destination, nameof(destination));
 
         Sector = sector;
@@ -25,7 +28,7 @@ public sealed record CallRegionLayout
 
     public FrameRegion Name { get; }
 
-    public FrameRegion Password { get; }
+    public FrameRegion? Password { get; }
 
     public FrameRegion Destination { get; }
 

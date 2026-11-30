@@ -10,6 +10,7 @@ public sealed record MonitoringConfiguration
     public const string ProductionProfile = "production";
     public const int SupportedWidth = 1920;
     public const int SupportedHeight = 1080;
+    private const int WuxgaHeight = 1200;
     public const double DefaultFramesPerSecond = 5;
     public const double MaximumFramesPerSecond = 10;
     public const double MinimumAnnouncementSpeed = 0.5d;
@@ -112,11 +113,11 @@ public sealed record MonitoringConfiguration
             throw new ConfigurationException("O campo profile deve ser test ou production.");
         }
 
-        if (RequiredWidth != SupportedWidth || RequiredHeight != SupportedHeight)
+        if (RequiredWidth != SupportedWidth || RequiredHeight is not (SupportedHeight or WuxgaHeight))
         {
             throw new ConfigurationException(
-                $"A resolução {RequiredWidth}x{RequiredHeight} ainda não foi validada. " +
-                $"Esta versão aceita somente {SupportedWidth}x{SupportedHeight}.");
+                $"A resolução {RequiredWidth}x{RequiredHeight} não é compatível. " +
+                $"Use {SupportedWidth}x{SupportedHeight} ou {SupportedWidth}x{WuxgaHeight}.");
         }
 
         if (double.IsNaN(FramesPerSecond) ||

@@ -12,7 +12,7 @@ public sealed class CallRegionLuminancePreprocessor
             regions.ObservedAt,
             Rgb24LuminanceConverter.Convert(regions.Sector),
             Rgb24LuminanceConverter.Convert(regions.Name),
-            Rgb24LuminanceConverter.Convert(regions.Password),
+            regions.Password is { } password ? Rgb24LuminanceConverter.Convert(password) : null,
             Rgb24LuminanceConverter.Convert(regions.Destination));
     }
 }

@@ -5,6 +5,11 @@ namespace VerboEmTela.Core.Announcements;
 
 public static class CallUtteranceFormatter
 {
+    private static readonly HashSet<string> NameParticles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "da", "das", "de", "do", "dos", "e",
+    };
+
     private static readonly string[] LetterNames =
     [
         "a", "bê", "cê", "dê", "é", "efe", "gê", "agá", "i", "jota",
@@ -29,7 +34,7 @@ public static class CallUtteranceFormatter
 
         var identity = call.IdentityKind switch
         {
-            IdentityKind.Name => call.Identity.Trim(),
+            IdentityKind.Name => FormatSpokenName(call.Identity),
             IdentityKind.Password => SpellPassword(call.Identity.Trim()),
             _ => throw new ArgumentOutOfRangeException(nameof(call), "Unsupported identity kind."),
         };
@@ -42,6 +47,14 @@ public static class CallUtteranceFormatter
         var sentenceEnd = destination.EndsWith('.') ? string.Empty : ".";
 
         return $"{identity}, dirija-se para {destination}{sentenceEnd}";
+    }
+
+    private static string FormatSpokenName(string name)
+    {
+        var parts = name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return parts.Count(part => !NameParticles.Contains(part)) > 2
+            ? $"{parts[0]} {parts[^1]}"
+            : string.Join(' ', parts);
     }
 
     private static string SpellPassword(string password)

@@ -19,14 +19,17 @@ public sealed class CallFrameRegionExtractor
         var frame = capturedFrame.Frame;
         EnsureContained(frame, _layout.Sector, nameof(_layout.Sector));
         EnsureContained(frame, _layout.Name, nameof(_layout.Name));
-        EnsureContained(frame, _layout.Password, nameof(_layout.Password));
+        if (_layout.Password is { } passwordRegion)
+        {
+            EnsureContained(frame, passwordRegion, nameof(_layout.Password));
+        }
         EnsureContained(frame, _layout.Destination, nameof(_layout.Destination));
 
         return new CallFrameRegions(
             capturedFrame.ObservedAt,
             frame.Crop(_layout.Sector),
             frame.Crop(_layout.Name),
-            frame.Crop(_layout.Password),
+            _layout.Password is { } password ? frame.Crop(password) : null,
             frame.Crop(_layout.Destination));
     }
 

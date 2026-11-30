@@ -8,7 +8,7 @@ public sealed record CallFrameRegions
         TimeSpan observedAt,
         Rgb24Frame sector,
         Rgb24Frame name,
-        Rgb24Frame password,
+        Rgb24Frame? password,
         Rgb24Frame destination)
     {
         if (observedAt < TimeSpan.Zero)
@@ -19,7 +19,7 @@ public sealed record CallFrameRegions
         ObservedAt = observedAt;
         Sector = sector ?? throw new ArgumentNullException(nameof(sector));
         Name = name ?? throw new ArgumentNullException(nameof(name));
-        Password = password ?? throw new ArgumentNullException(nameof(password));
+        Password = password;
         Destination = destination ?? throw new ArgumentNullException(nameof(destination));
     }
 
@@ -29,7 +29,7 @@ public sealed record CallFrameRegions
 
     public Rgb24Frame Name { get; }
 
-    public Rgb24Frame Password { get; }
+    public Rgb24Frame? Password { get; }
 
     public Rgb24Frame Destination { get; }
 }

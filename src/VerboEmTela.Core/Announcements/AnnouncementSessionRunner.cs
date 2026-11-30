@@ -45,7 +45,8 @@ public sealed class AnnouncementSessionRunner
         IFrameSource source,
         CancellationToken cancellationToken = default,
         Action<AnnouncementPlaybackResult>? onPlaybackResult = null,
-        Action<bool>? onPanelArmedChanged = null)
+        Action<bool>? onPanelArmedChanged = null,
+        Action<FrameProcessingStatus>? onFrameStatusChanged = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         cancellationToken.ThrowIfCancellationRequested();
@@ -60,11 +61,18 @@ public sealed class AnnouncementSessionRunner
             CancellationTokenSource? playbackCancellation = null;
             var playback = Task.CompletedTask;
             var recoveringPanel = false;
+            FrameProcessingStatus? previousStatus = null;
 
             try
             {
                 await foreach (var result in _monitor.RunAsync(source, session.Token).ConfigureAwait(false))
                 {
+                    if (result.Status != previousStatus)
+                    {
+                        onFrameStatusChanged?.Invoke(result.Status);
+                        previousStatus = result.Status;
+                    }
+
                     if (result.PanelLost)
                     {
                         recoveringPanel = true;
